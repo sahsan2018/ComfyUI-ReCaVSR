@@ -47,12 +47,52 @@ class ArrayFrames:
         return self.frames[start:stop]
 
 
+
+def count_decoded_frames(video):
+    """Count actual decoded video frames within the active trim window."""
+    start, duration = video.get_active_trim_window()
+
+    with av.open(video.get_stream_source()) as container:
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+
+        start_pts = int(start / stream.time_base)
+        end_pts = (
+            int((start + duration) / stream.time_base)
+            if duration else None
+        )
+
+        if start_pts:
+            container.seek(start_pts, stream=stream)
+
+        count = 0
+
+        for frame in container.decode(stream):
+            pts = frame.pts
+
+            if pts is not None:
+                if pts < start_pts:
+                    continue
+
+                if end_pts is not None and pts >= end_pts:
+                    break
+
+            count += 1
+
+    if count == 0:
+        raise ValueError("ReCaVSR: No decodable video frames found.")
+
+    return count
+
+
 class FileFrames:
     """A file-backed VIDEO decoded forward as rgb24, keeping only the frames a block still needs. Honours the
     VIDEO's trim window as ComfyUI's own decode does."""
 
     def __init__(self, video):
-        self.video, self.total, self.fps = video, video.get_frame_count(), video.get_frame_rate()
+        self.video = video
+        self.fps = video.get_frame_rate()
+        self.total = count_decoded_frames(video)
         self.container = av.open(video.get_stream_source())
         stream = self.container.streams.video[0]
         stream.thread_type = "AUTO"
