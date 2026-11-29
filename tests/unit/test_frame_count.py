@@ -7,7 +7,12 @@ from recavsr import frame_reader
 
 
 class FakeContainer:
-    """Controlled decoder behavior; the production count function remains unmocked."""
+    """Controlled decoder behavior; the production count function remains unmocked.
+
+    seek() records the request without repositioning the supplied frame list.
+    These tests characterize filtering and errors, not real demuxer seeking,
+    native ComfyUI trimming or the creation of missing-PTS media.
+    """
 
     def __init__(self, pts, *, failure=None):
         self.stream = SimpleNamespace(time_base=Fraction(1, 25), thread_type=None)

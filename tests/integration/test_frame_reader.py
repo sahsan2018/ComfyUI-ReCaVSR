@@ -51,11 +51,26 @@ def test_trim_selects_exact_frames(make_video, first, count):
         reader.close()
 
 
-def test_empty_trim_window(make_video):
+def test_out_of_range_trim_is_rejected(make_video):
     video, _ = make_video(4, start=Fraction(10, 25), duration=Fraction(2, 25))
-    # Some demuxers reject an out-of-range seek; use an empty in-range
-    # time window between consecutive frame timestamps instead in unit tests.
+    # The trim starts past the end of the clip. A demuxer may reject the seek
+    # or the count function may discover an empty decoded window.
     with pytest.raises((ValueError, av.FFmpegError)):
+        frame_reader.count_decoded_frames(video)
+
+
+def test_in_range_trim_with_no_frame_timestamps(make_video):
+    # Frame timestamps are 0, 40, 80 and 120 ms. The nonzero interval
+    # [50, 70) ms lies inside the clip but contains no frame timestamp.
+    start, duration = Fraction(50, 1000), Fraction(20, 1000)
+    video, _ = make_video(4, start=start, duration=duration)
+    with av.open(str(video.path)) as container:
+        stream = container.streams.video[0]
+        timestamps = [frame.pts * frame.time_base for frame in container.decode(stream)]
+    assert timestamps == [Fraction(i, 25) for i in range(4)]
+    assert timestamps[0] < start < start + duration < timestamps[-1]
+    assert not any(start <= timestamp < start + duration for timestamp in timestamps)
+    with pytest.raises(ValueError, match="No decodable video frames"):
         frame_reader.count_decoded_frames(video)
 
 
@@ -111,18 +126,40 @@ def test_eof_short_read_characterization(make_video):
         reader.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Baseline FileFrames may silently return unrelated cached frames on backward lookup; Stage 1")
+class UnexpectedFrameSubstitution(AssertionError):
+    """Only incorrect returned pixels qualify for the known expected failure."""
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=UnexpectedFrameSubstitution,
+    reason="Baseline FileFrames can return unrelated cached frames on backward lookup; Stage 1",
+)
 def test_evicted_frames_must_not_be_silently_substituted(make_video):
     video, expected = make_video(12)
     reader = frame_reader.FileFrames(video)
     try:
-        reader.get(0, 5)
-        reader.get(5, 10)
+        np.testing.assert_array_equal(reader.get(0, 5), expected[:5])
+        assert reader.first == 0
+        np.testing.assert_array_equal(np.stack(reader.cache), expected[:5])
+
+        np.testing.assert_array_equal(reader.get(5, 10), expected[5:10])
+        assert reader.first == 5
+        np.testing.assert_array_equal(np.stack(reader.cache), expected[5:10])
+
+        # On the baseline the cache slice is [-5:-3], selecting frames 5 and 6.
+        # A future explicit ValueError rejection is acceptable, but must trigger
+        # XPASS(strict) and review rather than silently keeping the xfail.
         try:
             result = reader.get(0, 2)
         except ValueError:
-            return  # A clear rejection is also acceptable for forward-only input.
-        np.testing.assert_array_equal(result, expected[:2])
+            return
+        try:
+            np.testing.assert_array_equal(result, expected[:2])
+        except AssertionError as error:
+            raise UnexpectedFrameSubstitution(
+                f"Requested frame IDs [0, 1]; returned first-pixel red values "
+                f"{result[:, 0, 0, 0].tolist()}, shape={result.shape}"
+            ) from error
     finally:
         reader.close()
