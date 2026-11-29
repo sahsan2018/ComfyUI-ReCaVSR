@@ -1,6 +1,7 @@
-# Initial manually pinned Python 3.12 test dependencies (Windows/Linux).
-# Validate resolution in CI; regenerate with uv pip compile --universal
-# --python-version 3.12 requirements-test.in -o requirements-test.txt.
+# Pinned Python 3.12 test dependencies (Windows/Linux).
+# All eight pins validated by local uv universal resolution against requirements-test.in
+# and this file as constraints; no version or platform-marker changes were required.
+# See docs/TestingGuide.md for the resolution and validation procedure.
 av==16.0.1
 colorama==0.4.6 ; sys_platform == "win32"
 iniconfig==2.1.0
