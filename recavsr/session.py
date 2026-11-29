@@ -1,7 +1,5 @@
 """Driving one video through the streaming model: block schedule, LQ preparation, the per-video state of the
 transformer and of the FlashDecoder, and the colour corrections (StableSR's AdaIN and wavelet matching)."""
-import math
-
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -12,29 +10,11 @@ except ImportError:
     cv2 = None
 
 from .cache import RollingRoPE
-from .dit import BODY_FRAMES, BODY_LATENTS, Conditioning, LQProjState, PREFIX_FRAMES, PREFIX_LATENTS
+from .dit import Conditioning, LQProjState
+from .scheduling import (BODY_FRAMES, BODY_LATENTS, PREFIX_FRAMES, PREFIX_LATENTS, STRIDE,
+                         block_schedule, padded_size, scaled_size)
 
-STRIDE = 32  # pixels per token: the VAE's 16 and the 2x2 patch
 WINDOW = (22, 40)  # self-attention window in tokens (height, width), the release's default
-
-
-def scaled_size(height, width, scale):
-    """Each dimension scaled and rounded half up, as the reference does."""
-    return math.floor(height * scale + 0.5), math.floor(width * scale + 0.5)
-
-
-def padded_size(height, width):
-    return height + (-height) % STRIDE, width + (-width) % STRIDE
-
-
-def block_schedule(total):
-    """(first frame, valid frames, block length): 21 frames, then 8 at a time; the last block is padded."""
-    start = 0
-    while start < total:
-        block = PREFIX_FRAMES if start == 0 else BODY_FRAMES
-        valid = min(block, total - start)
-        yield start, valid, block
-        start += valid
 
 
 def upscale_frames(frames, size):

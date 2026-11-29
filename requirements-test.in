@@ -1,0 +1,4 @@
+# CPU tests only, Python 3.12. Do not install into ComfyUI's embedded Python.
+av==16.0.1
+numpy==2.2.6
+pytest==8.4.2

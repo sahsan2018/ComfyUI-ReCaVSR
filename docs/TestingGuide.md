@@ -62,3 +62,16 @@ Run on input and output (use appropriate filenames). Verify audio and timing sep
 
 ## Deployment / rollback
 Close ComfyUI. In the installed checkout, verify `git status --short` and preserve any unrelated changes. Fetch origin; switch detached to the reviewed candidate commit (`git switch --detach <commit>`). Launch normally and test. Close ComfyUI and `git switch local/validated-baseline` to restore baseline. Do not allow manager auto-updates of the fork during tests. Do not reset or clean untracked files blindly. Confirm baseline HEAD and smoke test if needed.
+
+## Stage 0C CPU test environment
+Use a separate Python 3.12 environment in the development checkout. Direct test requirements are in `requirements-test.in`; `requirements-test.txt` contains initial manually selected pins for the direct and transitive dependencies (including Windows-only colorama). The pins still require installation validation on both CI platforms; they are not represented as resolver-generated. To update pins deliberately, use `uv pip compile --universal --python-version 3.12 requirements-test.in -o requirements-test.txt`, review the result and validate both platforms.
+
+PowerShell (development checkout only):
+```powershell
+uv venv --python 3.12 .venv
+uv pip sync requirements-test.txt --python .venv\Scripts\python.exe
+& ".\.venv\Scripts\python.exe" -m pytest
+```
+Linux: use `.venv/bin/python` instead of `.venv\Scripts\python.exe`. CI uses setup-python and pip with the same pins, binary wheels only. Never sync requirements into EZi's Python. `pytest.ini` restricts discovery to unit/integration tests and uses importlib mode plus a conftest cutoff to avoid importing the root ComfyUI extension. The empty internal package initializer allows imports of the CPU modules directly. The GPU parity script is not collected. No model weights, external media, FFmpeg executable, Torch or ComfyUI are required for these tests.
+
+Fixtures generate small FFV1/bgr0 Matroska files at 25 fps in pytest temporary directories. Unique RGB8 patterns verify exact frame identity and ordering. The mocked video adapter supplies the same minimal methods as file-backed VIDEO; this is not an integration test of ComfyUI's native trim API. Controlled PTS/decode tests mock only the container boundary. The two-open count-first test and short-read characterization describe existing behavior, not future requirements. A strict expected-failure test documents the known forward-cache backward-lookup limitation; Stage 1 must revisit it. Tensor-level padding, full VAE, encoder runtime, worker failures, real ComfyUI VIDEO timing and GPU output remain outside this CPU suite. The inherited parity script remains unchanged. A matched-seed GPU smoke test of the extracted modules against the validated baseline is required before merge.

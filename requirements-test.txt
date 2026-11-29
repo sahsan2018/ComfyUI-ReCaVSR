@@ -1,0 +1,11 @@
+# Initial manually pinned Python 3.12 test dependencies (Windows/Linux).
+# Validate resolution in CI; regenerate with uv pip compile --universal
+# --python-version 3.12 requirements-test.in -o requirements-test.txt.
+av==16.0.1
+colorama==0.4.6 ; sys_platform == "win32"
+iniconfig==2.1.0
+numpy==2.2.6
+packaging==25.0
+pluggy==1.6.0
+pygments==2.19.2
+pytest==8.4.2
