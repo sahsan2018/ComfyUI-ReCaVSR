@@ -1,0 +1,39 @@
+# Development roadmap
+
+Goal: reliable long-video restoration with continuous ReCaVSR inference, configurable streaming output and optional interpolation. INT8 ConvRot with FlashDecoder is the primary configuration; RelayVSR 4x remains a comparison/fallback. Listing a milestone does not authorize implementation. Each milestone requires design review, a branch from development, focused regressions, baseline comparison and approval before merge. Keep the validated baseline unchanged.
+
+## Stage 0A: repository setup — completed
+Fork and separate development checkout established, with upstream `main` and recovery point `local/validated-baseline`. Preserve attribution and licensing. Out of scope: inference changes.
+
+## Stage 0B: project foundation documentation — current
+Review source, baseline diff, inherited tests and CI; document observations, limitations and decisions. Acceptance: consistent descriptions and provenance, no production changes, preserve historical records. Out of scope: feature implementation and enabling publishing.
+
+## Stage 0C: testing infrastructure and CPU CI
+Design isolated CPU unit tests and generated-media PyAV integration tests in a development environment separate from EZi. Pytest is preferred subject to design review. Acceptance: reproducible setup and CPU CI, no weights or GPU initialization for isolated tests, clear dependencies and documented commands. Regression: existing GPU parity remains available. Out of scope: package changes in active ComfyUI, publishing workflow changes, model changes.
+
+## Stage 1: single-pass EOF-driven input
+Replace the count-first workaround for file-backed input with decoded-frame-driven scheduling. Preserve 21-frame prefix, 8-frame subsequent blocks, last-frame padding, actual valid counts and continuous state; metadata is progress guidance only. Retain source frames until corresponding decoder output has been processed, without assuming immediate one-to-one block output. Define and test full-VAE compatibility separately; full-VAE streaming redesign is deferred. Acceptance: one sequential decode, exact output counts, bounded frame and inference-state memory, correct trim, color correction and array/component behavior; no empty inference block. Test missing timestamps, short reads, decode errors, empty inputs, cancellation and cleanup. Cleanup needed for safe Stage 1 is required here. Out of scope: model math and encoder defaults.
+
+## Stage 2: streaming resource reliability and lifecycle
+Systematically define ownership and cleanup of source, writer, buffers, thread and temporary output. Acceptance: bounded failure propagation, cancellation and backpressure; no leaked resources or successful partial output; subsequent workflow succeeds where practical. Regress normal processing, initialization, producer, worker and flush failures. Out of scope: new codec features and full-VAE streaming redesign.
+
+## Stage 3: configurable streaming encoding
+Design optional encoder configuration, retaining current auto defaults. Evaluate FFV1/MKV RGB8, YUV444 and configurable NVENC. Recommended policy for new explicit selections: fail clearly when unavailable; auto may use documented fallback. Further fallback requires explicit design approval, including compatibility with existing workflows. Acceptance: actual initialization and codec/container/pixel-format compatibility, odd dimensions, runtime and flush failures, exact RGB8 sample round trip and final Save Video verification without silent re-encoding. RGB8 losslessness preserves submitted samples after quantization; lossless converted YUV preserves YUV samples instead. Regress bounded buffers, backpressure, audio/no audio and cleanup. Out of scope: claims of floating-point losslessness or unverified hardware lossless modes.
+
+## Stage 4: diagnostics and performance instrumentation
+Measure input decode, preprocessing, transformer, decoder/postprocessing, transfer/queue wait, encoding, finalization and prompt time separately. Acceptance: meaningful counts, codec and failure context, documented measurement boundaries and opt-in synchronization where needed. Regress output and timing overhead. Out of scope: speculative optimization.
+
+## Stage 5: audio and media fidelity
+Investigate stream selection, layouts, trims, packet passthrough versus re-encoding, memory, SAR, color metadata, timestamps and A/V sync. Acceptance: documented supported timing and audio behavior with generated and representative media. Regress no-audio and trims. Out of scope: untested VFR preservation claims.
+
+## Stage 6: scene-aware temporal processing
+Design optional detection and reset of all relevant transformer and decoder state. Acceptance: default off, exact frame counts and no duplicated padding; test hard cuts, dissolves, flashes and false positives. Regress continuous default behavior. Out of scope: automatic writer restart without justification.
+
+## Stage 7: source preprocessing
+Evaluate optional mild denoise, deblock and antialiasing against source artifacts and reference pairs. Acceptance: default off, preserved timing and streaming with visual comparisons. Regress default output and frame count. Out of scope: mandatory filtering or erasure of genuine texture.
+
+## Stage 8: frame interpolation integration
+Re-evaluate RIFE TensorRT on Blackwell with a verified lossless file intermediate first. Acceptance: scene cuts, frame counts, timestamps, audio and final compression validated. Regress standalone restoration. Out of scope: direct streaming before standalone stages are robust.
+
+## Stage 9: performance and thermal optimization
+Profile measured bottlenecks and sustained temperatures; evaluate supported cooling, power and kernel/precision changes with matched quality. Acceptance: reproducible baseline comparisons and documented limits. Regress fidelity and memory. Out of scope: global package updates or speculative tuning.
