@@ -1,0 +1,49 @@
+# Architecture: existing baseline
+
+Status: source review of checkout `a9c5b9b`, parent `8317694` (2.0.0); this is not an implementation specification. `a9c5b9b` is the current validated recovery baseline and contains a temporary decoded-frame-count workaround. Findings describe that checkout, not future EOF-driven behavior.
+
+## Processing flow
+
+```mermaid
+flowchart TD
+ A[File-backed VIDEO] --> B[FileFrames]
+ C[IMAGE or component VIDEO] --> D[ArrayFrames]
+ B --> E[Upscale node orchestration]
+ D --> E
+ E --> F[Prepare temporal block]
+ F --> G[VideoStream transformer]
+ G --> H[DecoderStream / FlashDecoder]
+ G --> I[Optional full VAE]
+ H --> J[Finish: color correction and RGB8]
+ I --> J
+ J --> K[Writer: pinned buffers and encoder thread]
+ K --> L[Temporary file-backed VIDEO]
+ L --> M[ComfyUI Save Video]
+```
+
+## Responsibilities
+- `nodes.py`: model loader and upscaler schemas; source selection, output geometry, activation budget and model residency, encoder selection, session orchestration, progress, output wrapping. Input projection chunking and KV offload can be enabled by the node's fit calculation. The block schedule is materialized as a list proportional to input frame count.
+- `recavsr/video_io.py`: `count_decoded_frames` decodes the active trim window; `FileFrames` then reads forward with a small cache. Trim uses stream-time-base PTS boundaries, with special cases for missing PTS that need regression coverage. `ArrayFrames` converts and retains the complete in-memory image batch as RGB8. `Writer` uses three pinned slots of four frames, a CUDA copy stream and an encoder worker. File audio is decoded/resampled into a full sample array and encoded as AAC, not packet-passed. The MP4 writer uses yuv420p and probes HEVC NVENC CQ19, H.264 NVENC CQ17, then CPU libx264 CRF14.
+- `recavsr/session.py`: output sizing and 32-pixel padding; temporal schedule (21-frame prefix, then 8-frame blocks); frame resizing/padding; transformer and decoder sessions; color matching. `VideoStream` retains recurrent latents, KV cache, projection history, rolling RoPE and seeded noise state. `DecoderStream` retains decoding state.
+- Model internals (`dit.py`, `cache.py`, loader and decoder code) should remain unchanged during the I/O milestones unless a reviewed necessity emerges.
+
+## Current limitations
+The scheduler trusts `source.total` and materializes `block_schedule(total)`. Baseline `a9c5b9b` counts frames in a complete first video decode, then opens the source again for inference: two video decode passes, not EOF-driven scheduling. Historical failure reporting distinguished 602 frames reported by the run from 597 successfully processed before a final-block tensor mismatch. The 597 is not established as the actual decoded source count; discrepancy and mechanism remain unconfirmed.
+
+The goal is bounded video-frame and inference-state memory for file-backed FlashDecoder processing, not universal constant memory. IMAGE/component VIDEO inputs retain all frames; full VAE retains all latent blocks on CPU, concatenates them and decodes the timeline into an output tensor; audio is held as a full sample array. The writer queue is bounded, but `blocks = list(...)` grows with duration.
+
+FlashDecoder output is yielded in stateful chunks; do not assume exact one-to-one timing between inference blocks and immediately available decoder output. Color correction looks up corresponding source frames. An EOF-driven reader must retain each frame until its output has been corrected, then release it. The VAE path decodes after transformer processing and looks up source frames from the beginning; a strictly forward-only bounded reader is not demonstrated to support this. Full-VAE streaming redesign is deferred; define compatibility or a limitation before Stage 1 ships.
+
+Exceptional cleanup is incomplete: normal execution closes writer/source, but no encompassing cleanup handles initialization, inference, cancellation, worker errors, flush errors and temporary output removal. Backpressure uses finite slots; bounded failure propagation and cancellation need tests. No deadlock has been reproduced. Writer assigns nominal frame rate; VFR, SAR, timestamps, color metadata and A/V sync remain unvalidated.
+
+File audio uses the first audio stream, decodes it fully before trimming samples and re-encodes AAC. The writer selects mono or stereo and passes at most the first two channels; other layouts and synchronization need validation. Encoder probing opens a separate codec context before actual MP4 stream creation, so a successful probe does not establish successful encoding or flushing. Existing explicit choices also fall back down the encoder list. The `encode wait` log measures writer closure after frame submissions, including finalization; it excludes concurrent encoding and producer-side blocking during submissions.
+
+The loader relies on ComfyUI model management, patchers and quantization operations. `pyproject.toml` declares no project dependencies; `requirements.txt` lists Triton and OpenCV headless. The code also relies on the surrounding ComfyUI runtime, PyTorch, PyAV and NumPy. This metadata alone is not a complete standalone environment specification; supported Windows/Triton and codec combinations require verification.
+
+## Source references
+- https://github.com/PedroMarinhoDev/ComfyUI-ReCaVSR/blob/8317694/nodes.py
+- https://github.com/PedroMarinhoDev/ComfyUI-ReCaVSR/blob/8317694/recavsr/video_io.py
+- https://github.com/PedroMarinhoDev/ComfyUI-ReCaVSR/blob/8317694/recavsr/session.py
+- https://github.com/PedroMarinhoDev/ComfyUI-ReCaVSR/blob/8317694/README.md
+
+Review the actual local tree and inherited tests/CI before implementation. Do not infer current upstream behavior from these historical links.
