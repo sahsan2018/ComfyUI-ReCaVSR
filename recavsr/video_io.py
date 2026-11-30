@@ -63,6 +63,9 @@ _QUARANTINE_LOCK = threading.Lock()
 # API: restart the backend. Keys are resolved CUDA device indices.
 _QUARANTINED = {}
 _UNACKNOWLEDGED = []
+# Independent ownership begins before file acquisition or transfer work. A
+# failed cleanup must not be the first place we attempt to secure ownership.
+_ACTIVE = set()
 
 
 @dataclass
@@ -111,6 +114,10 @@ class Writer:
         self._ack = threading.Event()
         self._gate = threading.Event()
         self._allowed = False
+        self._abort_requested = False
+        self._device_key = None
+        self._device_safe = True
+        self._close_attempted = set()
         self._graceful = False
         self._ledger = []
         self.free, self.work = queue.Queue(), queue.Queue()
@@ -121,11 +128,14 @@ class Writer:
         self.submitted_count = self.encoded_count = 0
         try:
             self._transfer = TorchTransfers(device, width, height, chunk)
-            key = self._transfer.device_key
-            if key is not None:
-                with _QUARANTINE_LOCK:
-                    if key in _QUARANTINED:
-                        raise RuntimeError(f"ReCaVSR: CUDA Writer on device {key} is quarantined; restart the backend.")
+            self._device_key = key = self._transfer.device_key
+            with _QUARANTINE_LOCK:
+                if key is not None and (key in _QUARANTINED or any(
+                        other._device_key == key and not other._device_safe
+                        and other.state in ("ABORTING", "ABORTED") for other in _ACTIVE)):
+                    raise RuntimeError(f"ReCaVSR: CUDA Writer on device {key} is quarantined; restart the backend.")
+                _ACTIVE.add(self)
+                self._device_safe = key is None
             # Windows exclusive creation can follow a dangling symlink.
             # Reject any existing directory entry first (including links).
             # This assumes the trusted temp namespace is not concurrently
@@ -199,6 +209,26 @@ class Writer:
         finally:
             self._busy = False
 
+    def _release_owner(self):
+        """Called only after resources are settled or independently retained."""
+        with _QUARANTINE_LOCK:
+            _ACTIVE.discard(self)
+
+    def _signal(self, event):
+        """Best effort, including an interruption after a signal took effect."""
+        for _ in range(2):
+            try:
+                if not event.is_set():
+                    event.set()
+                if event.is_set():
+                    return True
+            except BaseException as error:
+                self._secondary(error)
+        return False
+
+    def _stopping(self):
+        return self._abort_requested or self._stop.is_set()
+
     def _raise_error(self):
         error = self.error
         if error is not None:
@@ -254,23 +284,26 @@ class Writer:
 
     def _worker_entry(self):
         try:
-            self._gate.wait()
-            if self._allowed and not self._stop.is_set():
+            # A failed startup/stop signal must not strand a denied entrant.
+            while not self._stopping() and not self._gate.wait(_POLL):
+                pass
+            if self._allowed and self._gate.is_set() and not self._stopping():
                 self._encode()
         except BaseException as error:
             self._remember(error)
-            self._stop.set()
+            self._abort_requested = True
+            self._signal(self._stop)
         finally:
             # No PyAV or slot access after this acknowledgement.
-            self._ack.set()
+            self._signal(self._ack)
 
     def _encode(self):
-        while not self._stop.is_set():
+        while not self._stopping():
             try:
                 index = self.work.get(timeout=_POLL)
             except queue.Empty:
                 continue
-            if self._stop.is_set():
+            if self._stopping():
                 return
             if index is None:
                 self._graceful = True
@@ -283,7 +316,7 @@ class Writer:
             # Only a successful wait establishes safe host access.
             slot.release_transfer()
             self._encode_slot(slot)
-            if self._stop.is_set():
+            if self._stopping():
                 return
             slot.state = "free"
             self.free.put_nowait(index)
@@ -291,7 +324,7 @@ class Writer:
     def _encode_slot(self, slot):
         # Keep the buffer worker-owned until all views in this call are gone.
         for frame in self._transfer.array(slot):
-            if self._stop.is_set():
+            if self._stopping():
                 return
             self.container.mux(self.stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")))
             self.encoded_count += 1
@@ -311,22 +344,28 @@ class Writer:
 
     def _wait_abort(self):
         """Wait for ownership, not merely apparent thread death after a join."""
-        self._stop.set()
-        self._gate.set()
+        self._abort_requested = True
+        self._signal(self._stop)
+        self._signal(self._gate)
         if self.thread is None or (not self._allowed and self.thread.ident is None):
             # A denied late entrant cannot touch the container.
             return True
-        while not self._ack.is_set():
+        interruptions = 0
+        while True:
             try:
-                if self._ack.wait(_POLL):
+                if self._ack.is_set() or self._ack.wait(_POLL):
                     break
                 if not self.thread.is_alive() and not self._ack.is_set():
                     if not self._allowed:
                         return True
                     self._secondary(RuntimeError("ReCaVSR: worker exited without relinquishing PyAV. Restart the backend."))
                     return False
+                interruptions = 0
             except BaseException as error:
                 self._secondary(error)
+                interruptions += 1
+                if interruptions >= 2:
+                    return False
         try:
             self.thread.join()
         except BaseException as error:
@@ -334,19 +373,37 @@ class Writer:
             self._secondary(error)
         return True
 
+    def _close_resource(self, name):
+        """Retain an uncertain native close; never retry it blindly."""
+        resource = getattr(self, name)
+        if resource is None or name in self._close_attempted:
+            return
+        try:
+            self._close_attempted.add(name)
+            resource.close()
+            setattr(self, name, None)
+        except BaseException as error:
+            self._secondary(error)
+            # A Python file can positively report closure even if close raised.
+            if name == "_handle" and getattr(resource, "closed", False):
+                self._handle = None
+
     def _close_outputs(self):
-        """Attempt each acquired close once, even when the other close fails."""
-        container, self.container = self.container, None
-        handle, self._handle = self._handle, None
-        for resource in (container, handle):
-            if resource is not None:
-                try:
-                    resource.close()
-                except BaseException as error:
-                    self._secondary(error)
+        """Do not detach either resource before entering its protected close."""
+        self._close_resource("container")
+        self._close_resource("_handle")
+
+    def _retry_identity(self):
+        if self._owned_path and self._identity is None and self._handle is not None:
+            try:
+                self._identity = self._file_identity(os.fstat(self._handle.fileno()))
+            except BaseException as error:
+                self._secondary(error)
 
     def _check_path(self):
-        if self._identity is None or self._file_identity(os.stat(self.path, follow_symlinks=False)) != self._identity:
+        if self._identity is None:
+            raise RuntimeError("ReCaVSR: output ownership could not be verified; preserving path.")
+        if self._file_identity(os.stat(self.path, follow_symlinks=False)) != self._identity:
             raise RuntimeError("ReCaVSR: output path identity changed; preserving replacement.")
 
     def _remove_partial(self):
@@ -369,7 +426,8 @@ class Writer:
                 _UNACKNOWLEDGED.append(self)
             if key is not None:
                 _QUARANTINED.setdefault(key, []).append((self._transfer, self._ledger))
-        message = "ReCaVSR: Writer resource completion is unproven; restart the backend."
+        reason = "worker ownership is unresolved" if worker else "CUDA transfer completion is unproven"
+        message = f"ReCaVSR: Writer {reason}; restart the backend."
         try:
             self.error.add_note(message)
         except BaseException:
@@ -380,27 +438,59 @@ class Writer:
             pass
 
     def _abort_internal(self):
+        # _ACTIVE already owns this Writer. Unexpected cleanup interruption
+        # must leave it there, not depend on successful emergency allocation.
         self.state = "ABORTING"
-        if not self._wait_abort():
-            # Never close PyAV or release memory without worker ownership.
-            self._retain_unsettled(worker=True)
-            self.state = "ABORTED"
-            return
-        settled = True
-        if any(slot.possible for slot in self._ledger):
+        self._abort_requested = True
+        try:
+            if not self._wait_abort():
+                # Never close PyAV or release memory without worker ownership.
+                self._retain_unsettled(worker=True)
+                return
+            settled = True
+            if any(slot.possible for slot in self._ledger):
+                try:
+                    self._transfer.settle()
+                except BaseException as error:
+                    settled = False
+                    self._secondary(error)
+                    self._retain_unsettled()
+            if settled:
+                self._device_safe = True
+                self._ledger.clear()
+            # If not settled, the quarantine now owns the intact ledger.
+            self._transfer = None
+            self._retry_identity()
             try:
-                self._transfer.settle()
+                self._close_outputs()
             except BaseException as error:
-                settled = False
+                # An interruption between separate close attempts must not
+                # strand the other resource. Attempt only unattempted closes.
                 self._secondary(error)
-                self._retain_unsettled()
-        if settled:
-            self._ledger.clear()
-        # Quarantined ledger and transfer are held outside this Writer.
-        self._transfer = None
-        self._close_outputs()
-        self._remove_partial()
-        self.state = "ABORTED"
+                self._close_outputs()
+            self._remove_partial()
+            if self.container is None and self._handle is None:
+                self._release_owner()
+            else:
+                # A failed native close is not proof of closure. Retain its
+                # owner; no device lockout if worker and transfer are settled.
+                self._report_retained()
+        except BaseException as error:
+            self._secondary(error)
+            self._report_retained()
+        finally:
+            self.state = "ABORTED"
+
+    def _report_retained(self):
+        message = "ReCaVSR: Writer cleanup incomplete; unresolved resources retained until backend restart."
+        try:
+            self.error.add_note(message)
+        except BaseException:
+            pass
+        try:
+            log.error(message)
+        except BaseException:
+            pass
 
     def abort(self):
         with self._operation():
@@ -444,10 +534,12 @@ class Writer:
                 self._raise_error()
                 self._cancel()
                 self._check_path()
+                self._device_safe = True
                 self._ledger.clear()
                 self._transfer = None
                 self._owned_path = False
                 self.state = "FINISHED"
+                self._release_owner()
             except BaseException as error:
                 self._remember(error)
                 self._abort_internal()

@@ -4,7 +4,9 @@ The ordinary CPU suite invokes groups in disposable subprocesses. Use real
 PyAV for success/file coverage and inject only at explicit failure boundaries.
 """
 from fractions import Fraction
+import gc
 import os
+import sys
 import threading
 from types import SimpleNamespace
 import weakref
@@ -60,6 +62,10 @@ class Transfer:
 @pytest.fixture(autouse=True)
 def transfer_adapter(monkeypatch):
     monkeypatch.setattr(vio, "TorchTransfers", Transfer)
+    # Isolate deliberately unresolved fake resources between cases.
+    monkeypatch.setattr(vio, "_ACTIVE", set())
+    monkeypatch.setattr(vio, "_QUARANTINED", {})
+    monkeypatch.setattr(vio, "_UNACKNOWLEDGED", [])
 
 
 def batch(n=4, value=90):
@@ -74,12 +80,14 @@ def wait(event):
     assert event.wait(5), "controlled thread rendezvous timed out"
 
 
-def assert_aborted(writer, path):
+def assert_aborted(writer, path, *, uncertain_container=False):
     assert writer.state == "ABORTED"
     assert writer._ack.is_set()
     assert not writer.thread.is_alive()
     assert not path.exists()
-    assert writer.container is None and writer._handle is None
+    assert (writer.container is not None) == uncertain_container
+    assert writer._handle is None
+    assert (writer in vio._ACTIVE) == uncertain_container
 
 
 def assert_same_error(writer, error):
@@ -199,6 +207,7 @@ def test_success_fifo_and_exact_encoder_input(monkeypatch, tmp_path):
                if name in ("video_flush", "close"))
     assert container.close_count == 1 and container.handle.closed
     assert writer._ledger == []
+    assert writer not in vio._ACTIVE
     writer.close()
     writer.abort()
     assert container.close_count == 1 and path.exists()
@@ -553,7 +562,7 @@ def test_finalize_failure_removes_output(monkeypatch, tmp_path, phase):
     with pytest.raises(OSError) as caught:
         writer.finish()
     assert caught.value is error
-    assert_aborted(writer, path)
+    assert_aborted(writer, path, uncertain_container=phase == "close")
     assert containers[0].close_count == 1 and containers[0].handle.closed
     assert_same_error(writer, error)
 
@@ -865,6 +874,10 @@ def test_finalize_owned_handle_close_failure(monkeypatch, tmp_path):
     error = OSError("handle close")
 
     class FailingClose:
+        @property
+        def closed(self):
+            return original_handle.closed
+
         def close(self):
             original_handle.close()
             raise error
@@ -876,3 +889,368 @@ def test_finalize_owned_handle_close_failure(monkeypatch, tmp_path):
     assert caught.value is error
     assert_aborted(writer, path)
     assert containers[0].close_count == 1 and original_handle.closed
+
+
+@pytest.mark.parametrize("signal", ["stop_before", "stop_after", "gate_before", "gate_after", "stop_always"])
+def test_submit_abort_signaling_failure_preserves_primary_and_settles(monkeypatch, tmp_path, signal):
+    fake_output(monkeypatch)
+    path = tmp_path / "signal.mp4"
+    writer = create(path, device=0)
+    assert writer in vio._ACTIVE
+    transfer = writer._transfer
+    primary = Cancelled("submit")
+    secondary = KeyboardInterrupt("cleanup signal")
+    original_copy = transfer.copy
+    source = batch()
+    target = writer._stop if signal.startswith("stop") else writer._gate
+    # A gate that already signaled needs no repeat; simulate a failed signal
+    # with the gate reset after the worker has entered its normal loop.
+    if signal.startswith("gate"):
+        writer.put(batch(1))
+        # Confirm the worker has processed the first submission before reset.
+        original_get = writer.free.get
+        indices = [original_get(timeout=5) for _ in range(3)]
+        for index in indices:
+            writer.free.put_nowait(index)
+        target.clear()
+    original_set = target.set
+    calls = []
+
+    def fail_signal():
+        calls.append(True)
+        if signal.endswith("after"):
+            original_set()
+        if len(calls) == 1 or signal == "stop_always":
+            raise secondary
+        original_set()
+
+    def fail_copy(slot):
+        original_copy(slot)
+        raise primary
+
+    monkeypatch.setattr(target, "set", fail_signal)
+    monkeypatch.setattr(transfer, "copy", fail_copy)
+    with pytest.raises(Cancelled) as caught:
+        writer.put(source)
+    assert caught.value is primary and writer.error is primary
+    assert calls
+    assert transfer.settles == 1
+    assert_aborted(writer, path)
+    assert not vio._QUARANTINED
+
+
+def test_quarantine_abort_interrupted_before_settlement_has_independent_owner(monkeypatch, tmp_path):
+    # Captured LogRecords can retain exception tracebacks and their owners.
+    monkeypatch.setattr(vio.log, "error", lambda *args, **kwargs: None)
+    path = tmp_path / "interrupted.mp4"
+    # Use class-level patches so monkeypatch's undo stack cannot own a Writer.
+    original_copy = Transfer.copy
+
+    def fail_copy(self, slot):
+        original_copy(self, slot)
+        raise Cancelled("primary")
+
+    def interrupted(self):
+        raise KeyboardInterrupt("before shutdown")
+
+    monkeypatch.setattr(Transfer, "copy", fail_copy)
+    monkeypatch.setattr(vio.Writer, "_wait_abort", interrupted)
+
+    def abandon():
+        writer = create(path, device=0)
+        source = batch()
+        refs = tuple(weakref.ref(x) for x in
+                     (writer, writer._transfer, source, writer._ledger[0].buffer))
+        with pytest.raises(Cancelled, match="primary") as caught:
+            writer.put(source)
+        assert writer.error is caught.value
+        assert writer.state == "ABORTED"
+        # The abort flag still stops the idle worker.
+        wait(writer._ack)
+        writer.thread.join(5)
+        assert writer._transfer.settles == 0
+        assert path.exists()
+        return refs
+
+    refs = abandon()
+    gc.collect()
+    assert all(ref() is not None for ref in refs)
+    assert refs[0]() in vio._ACTIVE
+    blocked = tmp_path / "blocked.mp4"
+    with pytest.raises(RuntimeError, match="restart the backend"):
+        create(blocked, device=0)
+    assert not blocked.exists()
+    # Test-only cleanup once the controlled fake transfer is known safe.
+    retained = refs[0]()
+    retained._transfer.settle()
+    retained._ledger.clear()
+    retained._close_outputs()
+    retained._remove_partial()
+    retained._release_owner()
+    del retained
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.parametrize("phase", ["before_container", "before_handle"])
+@pytest.mark.parametrize("operation", ["finish", "abort"])
+def test_finalize_interrupted_between_resource_closes(monkeypatch, tmp_path, phase, operation):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "close-window.mp4"
+    writer = create(path)
+    container = containers[0]
+    container.writer = writer
+    error = KeyboardInterrupt(phase)
+    original = writer._close_resource
+    failures = []
+
+    def interrupt(name):
+        if name == ("container" if phase == "before_container" else "_handle") and not failures:
+            failures.append(name)
+            # Both still-owned resources must be reachable before their close.
+            assert writer._handle is container.handle
+            if name == "container":
+                assert writer.container is container
+            raise error
+        return original(name)
+
+    monkeypatch.setattr(writer, "_close_resource", interrupt)
+    writer.put(batch(1))
+    with pytest.raises(KeyboardInterrupt) as caught:
+        getattr(writer, operation)()
+    assert caught.value is error
+    assert failures
+    assert container.close_count == 1 and container.handle.closed
+    assert_aborted(writer, path)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_acquire_identity_lookup_failure(monkeypatch, tmp_path, caplog, persistent):
+    path = tmp_path / "identity.mp4"
+    primary = OSError("initial identity lookup")
+    original = os.fstat
+    calls = []
+
+    def fail(fd):
+        calls.append(fd)
+        if len(calls) == 1 or persistent:
+            raise primary
+        return original(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vio.os, "fstat", fail)
+        with pytest.raises(OSError) as caught:
+            create(path)
+    assert caught.value is primary
+    assert len(calls) == 2
+    assert path.exists() == persistent
+    assert not vio._ACTIVE
+    if persistent:
+        assert path.stat().st_size == 0
+        assert "ownership could not be verified" in caplog.text
+        assert "identity changed" not in caplog.text
+
+
+def test_worker_source_lifetime_and_destination_lease(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    path = tmp_path / "lifetime.mp4"
+    writer = create(path, device=0)
+    transfer = writer._transfer
+    waiting, complete = threading.Event(), threading.Event()
+    encoding, encoded = threading.Event(), threading.Event()
+    original_wait, original_encode = transfer.wait, writer._encode_slot
+    source = batch()
+    source_ref = weakref.ref(source)
+    destination_ref = weakref.ref(writer._ledger[0].buffer)
+
+    def blocked_wait(slot):
+        waiting.set()
+        wait(complete)
+        original_wait(slot)
+
+    def blocked_encode(slot):
+        encoding.set()
+        wait(encoded)
+        original_encode(slot)
+
+    monkeypatch.setattr(transfer, "wait", blocked_wait)
+    monkeypatch.setattr(writer, "_encode_slot", blocked_encode)
+    try:
+        writer.put(source)
+        del source
+        wait(waiting)
+        gc.collect()
+        assert source_ref() is not None
+        assert destination_ref() is not None
+        assert writer._ledger[0].state == "worker" and writer.free.qsize() == 2
+        complete.set()
+        wait(encoding)
+        gc.collect()
+        assert source_ref() is None
+        assert destination_ref() is not None
+        assert writer.free.qsize() == 2
+    finally:
+        complete.set()
+        encoded.set()
+        writer.finish()
+    assert writer not in vio._ACTIVE
+    assert writer._ledger == []
+
+
+def test_quarantine_real_adapter_resolves_device_key(monkeypatch, tmp_path):
+    from recavsr.writer_transfer import TorchTransfers
+
+    class Device:
+        def __init__(self, name, index=None):
+            if isinstance(name, Device):
+                self.type, self.index = name.type, name.index
+            else:
+                name, sep, number = name.partition(":")
+                self.type = name
+                self.index = int(number) if sep else index
+
+    fake_torch = SimpleNamespace(device=Device, cuda=SimpleNamespace(current_device=lambda: 2))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    implicit = TorchTransfers("cuda", 16, 16, 4)
+    explicit = TorchTransfers("cuda:2", 16, 16, 4)
+    cpu = TorchTransfers("cpu", 16, 16, 4)
+    assert implicit.device_key == explicit.device_key == 2
+    assert implicit.device.index == explicit.device.index == 2
+    assert cpu.device_key is None
+    vio._QUARANTINED[2] = []
+    monkeypatch.setattr(vio, "TorchTransfers", TorchTransfers)
+    for device in ("cuda", "cuda:2"):
+        path = tmp_path / (device.replace(":", "-") + ".mp4")
+        with pytest.raises(RuntimeError, match="quarantined"):
+            create(path, device=device)
+        assert not path.exists()
+
+
+def test_quarantine_missing_worker_ack_retains_container_and_blocks_device(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    # Simulate abnormal termination outside the protected target.
+    monkeypatch.setattr(vio.Writer, "_worker_entry", lambda self: None)
+    path = tmp_path / "unacknowledged.mp4"
+    writer = create(path, device=0)
+    writer.thread.join(5)
+    assert not writer.thread.is_alive() and not writer._ack.is_set()
+    container, handle = writer.container, writer._handle
+    with pytest.raises(RuntimeError, match="terminated unexpectedly"):
+        writer.put(batch(1))
+    assert writer.state == "ABORTED"
+    assert writer in vio._ACTIVE and writer in vio._UNACKNOWLEDGED
+    assert writer.container is container and container.close_count == 0
+    assert writer._handle is handle and not handle.closed
+    assert path.exists() and len(writer._ledger) == 3
+    with pytest.raises(RuntimeError, match="quarantined"):
+        create(tmp_path / "blocked.mp4", device=0)
+    # No real worker access in this synthetic probe. Close test resources.
+    writer._close_outputs()
+    writer._remove_partial()
+    writer._release_owner()
+
+
+def test_quarantine_registry_alone_retains_transfer_after_writer_collection(monkeypatch, tmp_path):
+    monkeypatch.setattr(vio.log, "error", lambda *args, **kwargs: None)
+    fake_output(monkeypatch)
+    original_copy = Transfer.copy
+
+    def fail_copy(self, slot):
+        original_copy(self, slot)
+        raise Cancelled("copy")
+
+    def fail_settle(self):
+        raise OSError("unsettled")
+
+    monkeypatch.setattr(Transfer, "copy", fail_copy)
+    monkeypatch.setattr(Transfer, "settle", fail_settle)
+
+    def run():
+        path = tmp_path / "quarantine-owner.mp4"
+        writer = create(path, device=0)
+        source = batch()
+        refs = tuple(weakref.ref(x) for x in
+                     (writer, writer._transfer, source, writer._ledger[0].buffer))
+        with pytest.raises(Cancelled, match="copy"):
+            writer.put(source)
+        assert_aborted(writer, path)
+        return refs
+
+    writer_ref, *resource_refs = run()
+    gc.collect()
+    assert writer_ref() is None
+    assert all(ref() is not None for ref in resource_refs)
+    assert 0 in vio._QUARANTINED and not vio._ACTIVE
+    # Simulated resources only. Prove the registry is the independent owner.
+    vio._QUARANTINED.clear()
+    gc.collect()
+    assert all(ref() is None for ref in resource_refs)
+
+
+@pytest.mark.parametrize("winner", ["producer", "worker"])
+def test_submit_distinct_first_errors_after_handoff(monkeypatch, tmp_path, winner):
+    fake_output(monkeypatch)
+    path = tmp_path / "first-error.mp4"
+    writer = create(path, device=0)
+    producer_error, worker_error = Cancelled("producer"), OSError("worker")
+    entered, release = threading.Event(), threading.Event()
+    original_put, original_remember = writer.work.put_nowait, writer._remember
+
+    def fail_wait(slot):
+        entered.set()
+        wait(release)
+        raise worker_error
+
+    def fail_handoff(index):
+        original_put(index)
+        wait(entered)
+        if winner == "worker":
+            release.set()
+        raise producer_error
+
+    def remember(error):
+        if error is producer_error and winner == "worker":
+            wait(writer._ack)
+        result = original_remember(error)
+        if error is producer_error and winner == "producer":
+            release.set()
+        return result
+
+    monkeypatch.setattr(writer._transfer, "wait", fail_wait)
+    monkeypatch.setattr(writer.work, "put_nowait", fail_handoff)
+    monkeypatch.setattr(writer, "_remember", remember)
+    try:
+        expected = producer_error if winner == "producer" else worker_error
+        with pytest.raises(type(expected)) as caught:
+            writer.put(batch())
+        assert caught.value is expected and writer.error is expected
+        assert_aborted(writer, path)
+    finally:
+        release.set()
+
+
+def test_success_exact_encoder_configuration(monkeypatch, tmp_path):
+    expected = {
+        "hevc nvenc": ("hevc_nvenc", {"preset": "p5", "tune": "hq", "rc": "vbr", "cq": "19", "b": "0"}),
+        "h264 nvenc": ("h264_nvenc", {"preset": "p5", "tune": "hq", "rc": "vbr", "cq": "17", "b": "0"}),
+        "h264": ("libx264", {"crf": "14", "preset": "medium"}),
+    }
+    assert list(vio.ENCODERS.items()) == list(expected.items())
+    containers = fake_output(monkeypatch)
+    original = FakeContainer.add_stream
+    calls = []
+
+    def capture(self, codec, **kwargs):
+        calls.append((codec, kwargs.copy()))
+        return original(self, codec, **kwargs)
+
+    monkeypatch.setattr(FakeContainer, "add_stream", capture)
+    for name, (codec, options) in expected.items():
+        writer = vio.Writer(tmp_path / (name + ".mp4"), 16, 16, Fraction(30000, 1001),
+                            name, "cpu")
+        assert len(writer._ledger) == 3
+        assert all(slot.buffer.shape == (4, 16, 16, 3) for slot in writer._ledger)
+        assert writer.stream.pix_fmt == "yuv420p"
+        writer.put(batch(1))
+        writer.close()
+        assert calls[-1] == (codec, {"rate": Fraction(30000, 1001), "options": options})
