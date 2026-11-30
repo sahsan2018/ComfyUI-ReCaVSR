@@ -1,0 +1,868 @@
+"""Child-only Writer cases; no Torch or native GPU required.
+
+The ordinary CPU suite invokes groups in disposable subprocesses. Use real
+PyAV for success/file coverage and inject only at explicit failure boundaries.
+"""
+from fractions import Fraction
+import os
+import threading
+from types import SimpleNamespace
+import weakref
+
+import av
+import numpy as np
+import pytest
+
+from recavsr import video_io as vio
+
+
+class Cancelled(BaseException):
+    pass
+
+
+class Transfer:
+    """Controlled stand-in for the native transfer boundary, not a Writer."""
+    def __init__(self, device, width, height, chunk):
+        self.device_key = device if isinstance(device, int) else None
+        self.shape = (chunk, height, width, 3)
+        self.settles = 0
+        self.copies = 0
+        self.waits = 0
+
+    def allocate(self):
+        return np.empty(self.shape, dtype=np.uint8)
+
+    def start(self):
+        pass
+
+    def validate(self, frames):
+        if (not isinstance(frames, np.ndarray) or frames.dtype != np.uint8
+                or frames.ndim != 4 or frames.shape[1:] != self.shape[1:]
+                or not 1 <= len(frames) <= self.shape[0]):
+            raise ValueError("invalid RGB8 batch")
+        return len(frames)
+
+    def copy(self, slot):
+        self.copies += 1
+        slot.possible = self.device_key is not None
+        slot.buffer[:slot.count] = slot.source
+
+    def wait(self, slot):
+        self.waits += 1
+
+    def array(self, slot):
+        return slot.buffer[:slot.count]
+
+    def settle(self):
+        self.settles += 1
+
+
+@pytest.fixture(autouse=True)
+def transfer_adapter(monkeypatch):
+    monkeypatch.setattr(vio, "TorchTransfers", Transfer)
+
+
+def batch(n=4, value=90):
+    return np.full((n, 16, 16, 3), value, dtype=np.uint8)
+
+
+def create(path, **kwargs):
+    return vio.Writer(path, 16, 16, Fraction(25), "h264", kwargs.pop("device", "cpu"), **kwargs)
+
+
+def wait(event):
+    assert event.wait(5), "controlled thread rendezvous timed out"
+
+
+def assert_aborted(writer, path):
+    assert writer.state == "ABORTED"
+    assert writer._ack.is_set()
+    assert not writer.thread.is_alive()
+    assert not path.exists()
+    assert writer.container is None and writer._handle is None
+
+
+def assert_same_error(writer, error):
+    with pytest.raises(type(error)) as caught:
+        writer.finish()
+    assert caught.value is error
+    writer.abort()
+
+
+class FakeStream:
+    def __init__(self, owner, name, layout=None):
+        self.owner, self.name = owner, name
+        self.layout = SimpleNamespace(name=layout)
+
+    def encode(self, frame=None):
+        self.owner.call(self.name + ("_flush" if frame is None else "_encode"))
+        return []
+
+
+class FakeContainer:
+    def __init__(self, handle, fail_at=None, error=None):
+        self.handle = handle
+        self.fail_at, self.error = fail_at, error
+        self.calls = []
+        self.close_count = 0
+        self.writer = None
+
+    def call(self, name):
+        self.calls.append((name, threading.current_thread()))
+        if name == self.fail_at:
+            raise self.error
+
+    def add_stream(self, codec, **kwargs):
+        name = "audio" if codec == "aac" else "video"
+        self.call("add_" + name)
+        return FakeStream(self, name, kwargs.get("layout"))
+
+    def mux(self, packets):
+        self.call("mux")
+
+    def close(self):
+        if self.writer is not None:
+            assert self.writer._ack.is_set()
+        self.close_count += 1
+        self.call("close")
+
+
+def fake_output(monkeypatch, *, fail_at=None, error=None):
+    containers = []
+
+    def open_fake(handle, mode, *, format):
+        assert mode == "w" and format == "mp4"
+        assert not handle.closed and handle.seekable()
+        container = FakeContainer(handle, fail_at, error)
+        containers.append(container)
+        return container
+
+    monkeypatch.setattr(vio.av, "open", open_fake)
+    return containers
+
+
+def test_success_real_disk_video_and_audio(tmp_path):
+    path = tmp_path / "real.mp4"
+    audio = (np.zeros((1, 24960), dtype=np.float32), 48000)
+    writer = create(path, audio=audio)
+    for first in range(0, 13, 4):
+        values = [32 + i * 12 for i in range(first, min(first + 4, 13))]
+        writer.put(np.stack([batch(1, value)[0] for value in values]))
+    writer.close()
+    assert writer.state == "FINISHED"
+    assert writer.submitted_count == writer.encoded_count == 13
+    assert writer._ack.is_set() and not writer.thread.is_alive()
+    writer.finish()
+    writer.abort()
+    assert path.is_file()
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        frames = list(container.decode(stream))
+        assert len(frames) == 13 and stream.average_rate == 25
+        assert stream.width == stream.height == 16
+        actual = [float(f.to_ndarray(format="rgb24").mean()) for f in frames]
+        np.testing.assert_allclose(actual, [32 + i * 12 for i in range(13)], atol=5, rtol=0)
+    with av.open(str(path)) as container:
+        stream = container.streams.audio[0]
+        assert stream.rate == 48000 and stream.layout.name == "mono"
+        assert sum(f.samples for f in container.decode(stream)) >= 24960
+    path.unlink()
+
+
+def test_success_fifo_and_exact_encoder_input(monkeypatch, tmp_path):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "fifo.mp4"
+    writer = create(path)
+    container = containers[0]
+    container.writer = writer
+    seen = []
+    # PyAV extension class is not patched. Capture at the transfer boundary
+    # used by the actual worker before its unchanged from_ndarray call.
+    transfer = writer._transfer
+    array = transfer.array
+
+    def capture(slot):
+        pixels = array(slot)
+        seen.extend(int(x[0, 0, 0]) for x in pixels)
+        return pixels
+
+    monkeypatch.setattr(transfer, "array", capture)
+    for i in range(13):
+        writer.put(batch(1, i))
+    writer.finish()
+    assert seen == list(range(13))
+    assert writer.submitted_count == writer.encoded_count == 13
+    calls = container.calls
+    assert sum(name == "video_encode" for name, _ in calls) == 13
+    assert all(thread is writer.thread for name, thread in calls if name == "video_encode")
+    assert all(thread is threading.current_thread() for name, thread in calls
+               if name in ("video_flush", "close"))
+    assert container.close_count == 1 and container.handle.closed
+    assert writer._ledger == []
+    writer.close()
+    writer.abort()
+    assert container.close_count == 1 and path.exists()
+    with pytest.raises(RuntimeError, match="FINISHED"):
+        writer.put(batch())
+
+
+def test_success_explicit_abort_and_following_writer(monkeypatch, tmp_path):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "abort.mp4"
+    writer = create(path)
+    containers[0].writer = writer
+    writer.put(batch())
+    writer.abort()
+    assert_aborted(writer, path)
+    writer.abort()
+    assert containers[0].close_count == 1
+    assert "video_flush" not in [name for name, _ in containers[0].calls]
+    with pytest.raises(RuntimeError, match="ABORTED"):
+        writer.finish()
+    next_path = tmp_path / "healthy.mp4"
+    healthy = create(next_path)
+    healthy.put(batch(1))
+    healthy.finish()
+    assert healthy.state == "FINISHED" and next_path.exists()
+
+
+def test_acquire_existing_file_preserved(tmp_path):
+    path = tmp_path / "exists.mp4"
+    path.write_bytes(b"not ours")
+    with pytest.raises(FileExistsError):
+        create(path)
+    assert path.read_bytes() == b"not ours"
+
+
+def test_acquire_dangling_link_preserved(tmp_path):
+    path = tmp_path / "link.mp4"
+    target = tmp_path / "missing.mp4"
+    try:
+        path.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on runner")
+    with pytest.raises(FileExistsError):
+        create(path)
+    assert path.is_symlink() and not target.exists()
+
+
+@pytest.mark.parametrize("stage", ["open", "add_video", "add_audio", "allocate", "start", "thread_before", "thread_after"])
+def test_acquire_constructor_rollback(monkeypatch, tmp_path, stage):
+    path = tmp_path / "constructor.mp4"
+    error = Cancelled(stage)
+    containers = fake_output(monkeypatch, fail_at=stage, error=error)
+    threads = []
+
+    def fail(*args, **kwargs):
+        raise error
+
+    if stage == "open":
+        monkeypatch.setattr(vio.av, "open", fail)
+    elif stage == "allocate":
+        original = Transfer.allocate
+        allocated = []
+
+        def fail_second(self):
+            if allocated:
+                raise error
+            buffer = original(self)
+            allocated.append(weakref.ref(buffer))
+            return buffer
+
+        monkeypatch.setattr(Transfer, "allocate", fail_second)
+    elif stage == "start":
+        monkeypatch.setattr(Transfer, "start", fail)
+    elif stage.startswith("thread_"):
+        original = threading.Thread.start
+
+        def fail_start(thread):
+            threads.append(thread)
+            if stage == "thread_after":
+                original(thread)
+            raise error
+
+        monkeypatch.setattr(threading.Thread, "start", fail_start)
+    audio = (np.zeros((1, 480), dtype=np.float32), 48000) if stage == "add_audio" else None
+    with pytest.raises(Cancelled) as caught:
+        create(path, audio=audio)
+    assert caught.value is error and not path.exists()
+    if containers:
+        assert containers[0].close_count == 1
+        assert containers[0].handle.closed
+        assert not any(name.endswith("_encode") for name, _ in containers[0].calls)
+    for thread in threads:
+        assert not thread.is_alive()
+
+
+def test_acquire_close_failure_preserves_constructor_error(monkeypatch, tmp_path):
+    containers = fake_output(monkeypatch)
+    primary = Cancelled("allocation")
+    secondary = OSError("close")
+
+    def fail_allocate(self):
+        raise primary
+
+    def fail_close(self):
+        self.close_count += 1
+        raise secondary
+
+    def fail_log(*args, **kwargs):
+        raise OSError("logging")
+
+    monkeypatch.setattr(Transfer, "allocate", fail_allocate)
+    monkeypatch.setattr(FakeContainer, "close", fail_close)
+    monkeypatch.setattr(vio.log, "error", fail_log)
+    path = tmp_path / "rollback.mp4"
+    with pytest.raises(Cancelled) as caught:
+        create(path)
+    assert caught.value is primary
+    assert containers[0].handle.closed and not path.exists()
+
+
+def test_submit_invalid_before_slot_acquisition(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    path = tmp_path / "invalid.mp4"
+    writer = create(path)
+    transfer = writer._transfer
+    with pytest.raises(ValueError) as caught:
+        writer.put(batch(5))
+    assert transfer.copies == 0
+    assert writer.free.qsize() == 3 and writer.submitted_count == 0
+    assert_aborted(writer, path)
+    assert_same_error(writer, caught.value)
+
+
+@pytest.mark.parametrize("phase", ["before_copy", "after_copy", "before_enqueue", "after_enqueue"])
+def test_submit_failure_preserves_ledger_until_settled(monkeypatch, tmp_path, phase):
+    fake_output(monkeypatch)
+    path = tmp_path / "handoff.mp4"
+    writer = create(path, device=0)
+    transfer = writer._transfer
+    error = Cancelled(phase)
+    frames = batch()
+    ledger = writer._ledger
+    old_copy, old_put = transfer.copy, writer.work.put_nowait
+    settled = []
+
+    def fail_copy(slot):
+        if phase == "before_copy":
+            raise error
+        old_copy(slot)
+        raise error
+
+    def fail_put(item):
+        if phase == "after_enqueue":
+            old_put(item)
+        raise error
+
+    def settle():
+        assert writer._ack.is_set()
+        pending = [slot for slot in ledger if slot.possible]
+        assert pending and pending[0].source is frames
+        assert pending[0].buffer is not None
+        settled.append(True)
+
+    if phase.endswith("copy"):
+        monkeypatch.setattr(transfer, "copy", fail_copy)
+    else:
+        monkeypatch.setattr(writer.work, "put_nowait", fail_put)
+    monkeypatch.setattr(transfer, "settle", settle)
+    if phase == "after_enqueue":
+        # Prevent the consumer from completing the transfer before abort.
+        monkeypatch.setattr(transfer, "wait", lambda slot: (_ for _ in ()).throw(error))
+    with pytest.raises(Cancelled) as caught:
+        writer.put(frames)
+    assert caught.value is error
+    assert_aborted(writer, path)
+    assert len(settled) == (0 if phase == "before_copy" else 1)
+    assert not ledger
+    assert_same_error(writer, error)
+
+
+def test_submit_wrong_thread_and_reentry_do_not_abort(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    path = tmp_path / "owner.mp4"
+    writer = create(path)
+    failures = []
+
+    def foreign():
+        try:
+            writer.abort()
+        except BaseException as error:
+            failures.append(error)
+
+    thread = threading.Thread(target=foreign)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(failures) == 1 and "producer thread" in str(failures[0])
+    assert writer.state == "OPEN"
+
+    def check():
+        with pytest.raises(RuntimeError, match="reentrant"):
+            writer.abort()
+
+    writer._check_cancel = check
+    writer.put(batch(1))
+    writer.finish()
+    assert writer.state == "FINISHED"
+
+
+@pytest.mark.parametrize("where", ["wait", "array", "encode", "mux", "return"])
+@pytest.mark.parametrize("kind", [RuntimeError, Cancelled])
+def test_worker_first_error_and_no_false_success(monkeypatch, tmp_path, where, kind):
+    error = kind(where)
+    containers = fake_output(monkeypatch, fail_at={"encode": "video_encode", "mux": "mux"}.get(where), error=error)
+    path = tmp_path / "worker.mp4"
+    writer = create(path, device=0)
+    containers[0].writer = writer
+    transfer = writer._transfer
+
+    def fail(*args, **kwargs):
+        raise error
+
+    if where in ("wait", "array"):
+        monkeypatch.setattr(transfer, where, fail)
+    elif where == "return":
+        monkeypatch.setattr(writer.free, "put_nowait", fail)
+    writer.put(batch())
+    wait(writer._ack)
+    assert writer.error is error
+    with pytest.raises(kind) as caught:
+        writer.close()
+    assert caught.value is error
+    assert_aborted(writer, path)
+    assert transfer.settles == (1 if where == "wait" else 0)
+    assert_same_error(writer, error)
+
+
+def test_worker_abnormal_return_never_finalizes(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    monkeypatch.setattr(vio.Writer, "_encode", lambda self: None)
+    path = tmp_path / "unexpected.mp4"
+    writer = create(path)
+    wait(writer._ack)
+    with pytest.raises(RuntimeError, match="terminated unexpectedly"):
+        writer.put(batch())
+    assert_aborted(writer, path)
+
+
+@pytest.mark.parametrize("mode", ["worker_error", "cancellation"])
+def test_worker_backpressure_stops_cooperatively(monkeypatch, tmp_path, mode):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "pressure.mp4"
+    writer = create(path, device=0)
+    containers[0].writer = writer
+    entered, release, attempted_wait = threading.Event(), threading.Event(), threading.Event()
+    error = Cancelled(mode)
+    transfer = writer._transfer
+    original_get = writer.free.get
+    original_wait = transfer.wait
+
+    def blocked_wait(slot):
+        entered.set()
+        wait(release)
+        if mode == "worker_error":
+            raise error
+        original_wait(slot)
+
+    monkeypatch.setattr(transfer, "wait", blocked_wait)
+    writer.put(batch())
+    wait(entered)
+    writer.put(batch())
+    writer.put(batch())
+    assert writer.free.empty()
+
+    def observed_get(*args, **kwargs):
+        attempted_wait.set()
+        return original_get(*args, **kwargs)
+
+    monkeypatch.setattr(writer.free, "get", observed_get)
+
+    def cancel():
+        if attempted_wait.is_set() and mode == "cancellation":
+            raise error
+
+    writer._check_cancel = cancel
+
+    def controller():
+        wait(attempted_wait)
+        if mode == "cancellation":
+            # Wait for abort signal, not an arbitrary scheduling delay.
+            wait(writer._stop)
+        release.set()
+
+    helper = threading.Thread(target=controller, daemon=True)
+    helper.start()
+    try:
+        with pytest.raises(Cancelled) as caught:
+            writer.put(batch())
+        assert caught.value is error
+        assert_aborted(writer, path)
+        assert transfer.settles == 1
+        assert writer.submitted_count == 12
+    finally:
+        release.set()
+        helper.join(5)
+
+
+def test_worker_interrupted_graceful_join_preserves_error(monkeypatch, tmp_path):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "join.mp4"
+    writer = create(path)
+    containers[0].writer = writer
+    writer.put(batch())
+    error = Cancelled("join")
+    old_join = writer.thread.join
+    attempts = []
+
+    def interrupt_once(*args, **kwargs):
+        assert writer._ack.is_set()
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise error
+        return old_join(*args, **kwargs)
+
+    monkeypatch.setattr(writer.thread, "join", interrupt_once)
+    with pytest.raises(Cancelled) as caught:
+        writer.finish()
+    assert caught.value is error
+    assert_aborted(writer, path)
+    assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("phase", ["video_flush", "audio_encode", "audio_flush", "close"])
+def test_finalize_failure_removes_output(monkeypatch, tmp_path, phase):
+    error = OSError(phase)
+    containers = fake_output(monkeypatch, fail_at=phase, error=error)
+    path = tmp_path / "flush.mp4"
+    audio = (np.zeros((1, 480), dtype=np.float32), 48000)
+    writer = create(path, audio=audio)
+    containers[0].writer = writer
+    writer.put(batch())
+    with pytest.raises(OSError) as caught:
+        writer.finish()
+    assert caught.value is error
+    assert_aborted(writer, path)
+    assert containers[0].close_count == 1 and containers[0].handle.closed
+    assert_same_error(writer, error)
+
+
+def test_finalize_empty_output_rejected(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    path = tmp_path / "empty.mp4"
+    writer = create(path)
+    with pytest.raises(ValueError, match="no submitted frames"):
+        writer.finish()
+    assert_aborted(writer, path)
+
+
+def test_finalize_cancel_after_worker_ack(monkeypatch, tmp_path):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "cancel.mp4"
+    writer = create(path)
+    containers[0].writer = writer
+    writer.put(batch())
+    error = Cancelled("finalizing")
+
+    def cancel():
+        if writer.state == "FINISHING" and writer._ack.is_set():
+            raise error
+
+    writer._check_cancel = cancel
+    with pytest.raises(Cancelled) as caught:
+        writer.finish()
+    assert caught.value is error
+    assert_aborted(writer, path)
+    assert "video_flush" not in [name for name, _ in containers[0].calls]
+
+
+def test_finalize_preserve_replaced_path(monkeypatch, tmp_path):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "replacement.mp4"
+    writer = create(path)
+    container = containers[0]
+    original_close = container.close
+
+    def replace_after_close():
+        original_close()
+        container.handle.close()
+        original = path.with_suffix(".old")
+        os.replace(path, original)
+        path.write_bytes(b"replacement")
+
+    monkeypatch.setattr(container, "close", replace_after_close)
+    with pytest.raises(RuntimeError, match="identity changed"):
+        writer.abort()
+    assert writer.state == "ABORTED"
+    assert path.read_bytes() == b"replacement"
+
+
+def test_finalize_secondary_close_unlink_logging_failures(monkeypatch, tmp_path):
+    primary = Cancelled("worker")
+    containers = fake_output(monkeypatch, fail_at="video_encode", error=primary)
+    path = tmp_path / "cleanup.mp4"
+    writer = create(path)
+    container = containers[0]
+
+    def close_fails():
+        container.close_count += 1
+        raise OSError("close")
+
+    def unlink_fails(*args):
+        raise OSError("unlink")
+
+    def log_fails(*args, **kwargs):
+        raise Cancelled("log")
+
+    monkeypatch.setattr(container, "close", close_fails)
+    monkeypatch.setattr(vio.os, "unlink", unlink_fails)
+    monkeypatch.setattr(vio.log, "error", log_fails)
+    writer.put(batch())
+    wait(writer._ack)
+    with pytest.raises(Cancelled) as caught:
+        writer.finish()
+    assert caught.value is primary
+    assert container.close_count == 1 and container.handle.closed
+    assert writer.state == "ABORTED" and path.exists()
+    writer.abort()
+    monkeypatch.undo()
+    path.unlink()
+
+
+def test_quarantine_indeterminate_transfer_retained_and_device_locked(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    # Keep test quarantine isolated from other cases; no real GPU resources.
+    monkeypatch.setattr(vio, "_QUARANTINED", {})
+    path = tmp_path / "unsettled.mp4"
+    writer = create(path, device=0)
+    transfer = writer._transfer
+    primary = Cancelled("after copy")
+    source = batch()
+    source_ref = weakref.ref(source)
+    buffer_ref = weakref.ref(writer._ledger[0].buffer)
+    old_copy = transfer.copy
+
+    def fail_copy(slot):
+        old_copy(slot)
+        raise primary
+
+    def fail_settle():
+        raise OSError("cannot prove completion")
+
+    monkeypatch.setattr(transfer, "copy", fail_copy)
+    monkeypatch.setattr(transfer, "settle", fail_settle)
+    with pytest.raises(Cancelled) as caught:
+        writer.put(source)
+    assert caught.value is primary
+    assert_aborted(writer, path)
+    assert 0 in vio._QUARANTINED
+    saved_transfer, ledger = vio._QUARANTINED[0][0]
+    assert saved_transfer is transfer and ledger[0].source is source
+    assert ledger[0].possible and ledger[0].buffer is buffer_ref()
+    assert any("restart the backend" in note for note in primary.__notes__)
+    del writer, source, ledger
+    assert source_ref() is not None and buffer_ref() is not None
+    blocked = tmp_path / "blocked.mp4"
+    with pytest.raises(RuntimeError, match="restart the backend"):
+        create(blocked, device=0)
+    assert not blocked.exists()
+    for device in ("cpu", 1):
+        other = create(tmp_path / f"other-{device}.mp4", device=device)
+        other.put(batch(1))
+        other.finish()
+        assert other.state == "FINISHED"
+
+
+def test_quarantine_event_failure_recoverable_after_stream_settle(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    monkeypatch.setattr(vio, "_QUARANTINED", {})
+    path = tmp_path / "recoverable.mp4"
+    writer = create(path, device=0)
+    transfer = writer._transfer
+    error = OSError("event wait")
+    monkeypatch.setattr(transfer, "wait", lambda slot: (_ for _ in ()).throw(error))
+    writer.put(batch())
+    wait(writer._ack)
+    with pytest.raises(OSError) as caught:
+        writer.finish()
+    assert caught.value is error
+    assert transfer.settles == 1
+    assert_aborted(writer, path)
+    assert not vio._QUARANTINED
+    healthy = create(tmp_path / "healthy.mp4", device=0)
+    healthy.put(batch(1))
+    healthy.finish()
+    assert healthy.state == "FINISHED"
+
+
+@pytest.mark.parametrize("phase", ["ready_record", "wait_event", "copy", "done_create",
+                                   "done_record", "context_exit", "record_stream", None])
+def test_submit_real_adapter_event_order_and_partial_transfer(monkeypatch, tmp_path, phase):
+    # Execute the actual adapter methods with a small fake Torch/native boundary.
+    # No CUDA or Torch import: this checks ordering and ownership, not native DMA.
+    from recavsr.writer_transfer import TorchTransfers
+
+    fake_output(monkeypatch)
+    error = Cancelled(str(phase))
+    calls = []
+
+    def operation(name):
+        calls.append(name)
+        if phase == name:
+            raise error
+
+    class Tensor:
+        def __init__(self, data, device):
+            self.data, self.device = data, device
+            self.shape, self.dtype, self.ndim = data.shape, data.dtype, data.ndim
+
+        def __len__(self):
+            return len(self.data)
+
+        def __getitem__(self, item):
+            return Tensor(self.data[item], self.device)
+
+        def copy_(self, source, non_blocking=False):
+            assert non_blocking
+            operation("copy")
+            self.data[:] = source.data
+
+        def record_stream(self, stream):
+            assert stream is copy_stream
+            operation("record_stream")
+
+        def numpy(self):
+            return self.data
+
+    producer_stream = object()
+
+    class Event:
+        def __init__(self, name):
+            self.name = name
+
+        def record(self, stream):
+            assert stream is (producer_stream if self.name == "ready" else copy_stream)
+            operation(self.name + "_record")
+
+        def synchronize(self):
+            assert self.name == "done"
+            operation("done_wait")
+
+    class Stream:
+        def wait_event(self, event):
+            assert event.name == "ready"
+            operation("wait_event")
+
+        def synchronize(self):
+            operation("settle")
+
+    copy_stream = Stream()
+
+    class Context:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            if args[0] is None:
+                operation("context_exit")
+
+    class Cuda:
+        events = 0
+
+        def current_stream(self, device):
+            assert device == "cuda:0"
+            return producer_stream
+
+        def Event(self):
+            self.events += 1
+            name = "ready" if self.events == 1 else "done"
+            operation(name + "_create")
+            return Event(name)
+
+        def stream(self, stream):
+            assert stream is copy_stream
+            return Context()
+
+        def Stream(self, device):
+            assert device == "cuda:0"
+            return copy_stream
+
+    def factory(device, width, height, chunk):
+        adapter = TorchTransfers.__new__(TorchTransfers)
+        adapter.torch = SimpleNamespace(cuda=Cuda(), uint8=np.dtype(np.uint8),
+                                        is_tensor=lambda x: isinstance(x, Tensor),
+                                        empty=lambda shape, **kw: Tensor(np.empty(shape, dtype=np.uint8), "cpu"))
+        adapter.device = "cuda:0"
+        adapter.cuda, adapter.device_key = True, 0
+        adapter.shape = (chunk, height, width, 3)
+        adapter.stream = None
+        return adapter
+
+    monkeypatch.setattr(vio, "TorchTransfers", factory)
+    path = tmp_path / "adapter.mp4"
+    writer = create(path)
+    source = Tensor(batch(), "cuda:0")
+    if phase is None:
+        writer.put(source)
+        writer.finish()
+        assert calls == ["ready_create", "ready_record", "wait_event", "copy",
+                         "done_create", "done_record", "context_exit", "record_stream", "done_wait"]
+        assert writer.state == "FINISHED"
+    else:
+        with pytest.raises(Cancelled) as caught:
+            writer.put(source)
+        assert caught.value is error
+        assert_aborted(writer, path)
+        assert ("settle" in calls) == (phase != "ready_record")
+        assert "done_wait" not in calls
+        assert writer.submitted_count == 0
+
+
+def test_worker_dequeue_failure_published(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    error = Cancelled("dequeue")
+    original = vio.Writer._encode
+
+    def gated(self):
+        entered.set()
+        wait(release)
+        return original(self)
+
+    monkeypatch.setattr(vio.Writer, "_encode", gated)
+    path = tmp_path / "dequeue.mp4"
+    writer = create(path)
+    wait(entered)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(writer.work, "get", fail)
+    release.set()
+    wait(writer._ack)
+    with pytest.raises(Cancelled) as caught:
+        writer.finish()
+    assert caught.value is error
+    assert_aborted(writer, path)
+
+
+def test_finalize_owned_handle_close_failure(monkeypatch, tmp_path):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "handle.mp4"
+    writer = create(path)
+    original_handle = writer._handle
+    error = OSError("handle close")
+
+    class FailingClose:
+        def close(self):
+            original_handle.close()
+            raise error
+
+    writer._handle = FailingClose()
+    writer.put(batch(1))
+    with pytest.raises(OSError) as caught:
+        writer.finish()
+    assert caught.value is error
+    assert_aborted(writer, path)
+    assert containers[0].close_count == 1 and original_handle.closed
