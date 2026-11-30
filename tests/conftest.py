@@ -37,7 +37,7 @@ def make_video(tmp_path):
     """Generate tiny FFV1/bgr0 clips with unique RGB8 patterns and exact 25fps timestamps."""
     serial = 0
 
-    def make(count, *, start=0, duration=0, metadata_count=None):
+    def make(count, *, start=0, duration=0, metadata_count=None, pts_offset=0):
         nonlocal serial
         path = tmp_path / f"fixture-{serial}.mkv"
         serial += 1
@@ -55,7 +55,7 @@ def make_video(tmp_path):
                 rgb[..., 2] = np.arange(16, dtype=np.uint8)[:, None] + 100
                 frames.append(rgb)
                 frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
-                frame.pts = i
+                frame.pts = i + pts_offset
                 frame.time_base = Fraction(1, 25)
                 container.mux(stream.encode(frame))
             container.mux(stream.encode())

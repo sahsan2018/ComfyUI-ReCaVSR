@@ -1,9 +1,17 @@
 """File-backed video input, independent of the model and tensor runtime.
 
-The baseline two-pass counting and forward-cache behavior are intentionally unchanged.
+The legacy two-pass reader remains active until Stage 1C. The new sequential
+reader is tested independently and does not retain previously returned blocks.
 """
+from dataclasses import dataclass
+from fractions import Fraction
+import logging
+
 import av
 import numpy as np
+
+
+log = logging.getLogger(__name__)
 
 
 def count_decoded_frames(video):
@@ -90,3 +98,137 @@ class FileFrames:
 
     def close(self):
         self.container.close()
+
+
+@dataclass(frozen=True)
+class ResolvedVideoInput:
+    """A borrowed VIDEO and its resolved trim/rate, reusable for sequential replay.
+
+    Resolve metadata before opening an inference container. In particular, the
+    installed ComfyUI may scan to resolve an end-relative trim. Never request
+    get_frame_count(). Do not open simultaneous readers over a shared buffer.
+    """
+
+    video: object
+    start: float | Fraction
+    duration: float | Fraction
+    fps: Fraction
+
+    @classmethod
+    def resolve(cls, video):
+        start, duration = video.get_active_trim_window()
+        fps = video.get_frame_rate()
+        return cls(video, start, duration, fps)
+
+
+class SequentialFrameReader:
+    """Read accepted frames once, transferring RGB8 blocks to the caller.
+
+    Own the PyAV container, not the VIDEO or its underlying file-like object.
+    A read returns up to limit frames, or None at terminal EOF. A nonempty
+    short read is final. No previously returned frame arrays are cached here.
+    decoded_count counts frames in successfully returned arrays. Any failed
+    read poisons this reader; it cannot be resumed or mistaken for normal EOF.
+    """
+
+    def __init__(self, resolved: ResolvedVideoInput):
+        self.fps = resolved.fps
+        self.decoded_count = 0
+        self.eof = False
+        self.closed = False
+        self.failed = False
+        self._shape = None
+        self._container = None
+        self._frames = None
+        try:
+            # The VIDEO rewinds its borrowed BytesIO here, if applicable.
+            self._container = av.open(resolved.video.get_stream_source())
+            stream = self._container.streams.video[0]
+            stream.thread_type = "AUTO"
+            # Preserve baseline integer conversion and raw stream PTS origin.
+            self._start_pts = int(resolved.start / stream.time_base)
+            self._end_pts = (
+                int((resolved.start + resolved.duration) / stream.time_base)
+                if resolved.duration else None
+            )
+            if self._start_pts:
+                self._container.seek(self._start_pts, stream=stream)
+            self._frames = iter(self._container.decode(stream))
+        except BaseException:
+            self._close_preserving_error()
+            raise
+
+    def read(self, limit):
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            raise ValueError("ReCaVSR: frame read limit must be a positive integer.")
+        if self.closed:
+            raise RuntimeError("ReCaVSR: cannot read a closed video reader.")
+        if self.failed:
+            raise RuntimeError("ReCaVSR: cannot resume a failed video reader.")
+        if self.eof:
+            return None
+
+        frames = []
+        try:
+            while len(frames) < limit:
+                # Only exhaustion of the decoder itself is normal EOF.
+                try:
+                    frame = next(self._frames)
+                except StopIteration:
+                    self.eof = True
+                    break
+                pts = frame.pts
+                if pts is not None:
+                    if pts < self._start_pts:
+                        continue
+                    if self._end_pts is not None and pts >= self._end_pts:
+                        self.eof = True
+                        break
+
+                rgb = frame.to_ndarray(format="rgb24")
+                if (rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3
+                        or min(rgb.shape[:2]) <= 0):
+                    raise ValueError(f"ReCaVSR: expected nonempty RGB8 frame, got {rgb.shape} {rgb.dtype}.")
+                if self._shape is None:
+                    self._shape = rgb.shape
+                elif rgb.shape != self._shape:
+                    raise ValueError(
+                        f"ReCaVSR: source frame geometry changed from {self._shape} to {rgb.shape} "
+                        f"at accepted frame {self.decoded_count + len(frames)}."
+                    )
+                frames.append(rgb)
+
+            if not frames:
+                return None
+            result = np.stack(frames)
+            self.decoded_count += len(result)
+            return result
+        except BaseException:
+            self.failed = True
+            raise
+
+    def close(self):
+        """Close once, without explicitly closing the borrowed source object."""
+        if self.closed:
+            return
+        self.closed = True
+        self._frames = None
+        container, self._container = self._container, None
+        if container is not None:
+            container.close()
+
+    def _close_preserving_error(self):
+        try:
+            self.close()
+        except BaseException:
+            log.exception("ReCaVSR: secondary error closing sequential video reader")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if exc_type is None:
+            self.close()
+        else:
+            self._close_preserving_error()
+        return False
