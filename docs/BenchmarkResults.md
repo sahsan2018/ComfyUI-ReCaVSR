@@ -46,3 +46,28 @@ Native SeedVR2 7B 2x was visually competitive but 4x showed severe blockiness; n
 | Lower/Upper Falls, 10s trims | ReCa more stable; Relay shows pulsing. Both show reconstructed-detail artifacts; origin not definitively established. |
 
 No blinded scores or objective reference metrics. Pulsing mechanism not established. Full Upper Falls beginning/middle/end visual comparison remains unrecorded. Keep source files locally and record checksums and precise settings for future tests.
+
+## Stage 0C GPU smoke comparison (2026-11-29)
+User-run on the existing EZi installation, validated baseline `a9c5b9b` versus reviewed candidate `2d7d49f`. Both launch logs report ComfyUI 0.46.0-54-gef507153a, embedded Python 3.12.10, PyTorch 2.11.0+cu130, DynamicVRAM and CK attention. Same 60-frame couch input, 640x480 -> 2560x1920, 4x INT8 ConvRot, fast kernels, FlashDecoder, no color fix, auto selecting HEVC NVENC, six blocks. Seeds randomized to force execution rather than cached output; exact seeds and decoded hashes not recorded. One cold and two warm runs per revision.
+
+| Metric | Baseline | Candidate |
+|---|---:|---:|
+| Cold prompt seconds | 11.50 | 11.37 |
+| Warm prompt seconds (1 / 2) | 8.96 / 9.05 | 9.04 / 9.13 |
+| Mean warm prompt seconds | 9.005 | 9.085 |
+| Mean warm prompt FPS (60 / mean seconds) | 6.66 | 6.60 |
+| Cold node seconds | 10.4 | 10.2 |
+| Mean warm node seconds | 8.55 | 8.65 |
+| Mean warm reported transformer seconds | 5.15 | 5.25 |
+| Mean warm reported decoder seconds | 1.55 | 1.60 |
+| Finalization seconds (all runs) | 0.1 | 0.1 |
+| Peak sampled GPU MiB | 21342 | 21596 |
+| Peak sampled working set GiB | 9.51 | 9.50 |
+| Peak sampled private memory GiB | 28.09 | 28.15 |
+| Minimum available RAM GiB | 21.76 | 21.82 |
+| Peak sampled GPU temperature C | 69.70 | 71.74 |
+| Peak sampled GPU power W | 303.01 | 304.20 |
+| Peak fan % | 39 | 40 |
+| Processed frames (each run) | 60 | 60 |
+
+Baseline telemetry and console timing came from separate repetitions after a restart, per user clarification; do not correlate them as synchronized samples. Device-wide GPU telemetry and process/OS memory samples are not allocator measurements. Warm mean prompt difference +0.080 s (+0.89%); peak sampled GPU difference +254 MiB (+1.19%); no meaningful performance or memory regression apparent in this small smoke sample. Private memory returned to roughly 16.7 GiB after each run. This does not establish long-duration leak freedom or statistical equivalence. User confirmed comparable visual quality and expected saved frame counts, and restored the active installation to the baseline. Raw output probe results were not supplied, and matched-seed/pixel-level parity was not performed. The user approved the smoke evidence for Stage 0C completion; all runtime changes in this milestone were mechanical module extraction. Preserve this baseline and use controlled matched seed sequences (e.g. 42/43/44) for future inference-facing regression tests.
