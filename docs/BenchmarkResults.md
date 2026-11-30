@@ -71,3 +71,38 @@ User-run on the existing EZi installation, validated baseline `a9c5b9b` versus r
 | Processed frames (each run) | 60 | 60 |
 
 Baseline telemetry and console timing came from separate repetitions after a restart, per user clarification; do not correlate them as synchronized samples. Device-wide GPU telemetry and process/OS memory samples are not allocator measurements. Warm mean prompt difference +0.080 s (+0.89%); peak sampled GPU difference +254 MiB (+1.19%); no meaningful performance or memory regression apparent in this small smoke sample. Private memory returned to roughly 16.7 GiB after each run. This does not establish long-duration leak freedom or statistical equivalence. User confirmed comparable visual quality and expected saved frame counts, and restored the active installation to the baseline. Raw output probe results were not supplied, and matched-seed/pixel-level parity was not performed. The user approved the smoke evidence for Stage 0C completion; all runtime changes in this milestone were mechanical module extraction. Preserve this baseline and use controlled matched seed sequences (e.g. 42/43/44) for future inference-facing regression tests.
+
+## Stage 1B.2 standalone native Writer validation (2026-11-30)
+User-run five-group matrix, baseline `a9c5b9b` vs candidate `428a541` (production package identical to accepted `3d9b6e0`). Existing EZi embedded Python 3.12.10, Torch 2.11.0+cu130, PyAV 18.0.0, NumPy 2.3.2, RTX PRO 5000 Blackwell (one visible CUDA device, CC 12.0). User supplied summary JSON, not media; results and hashes rechecked, no raw private reports committed. Exact hashes here refer to the reports, not independently re-encoded media on this review machine.
+
+### Correctness and recoverable failures
+| Case | Jobs | Result |
+|---|---:|---|
+| CPU libx264 CRF14, video-only / mono / stereo / 3 input channels | 8 | All four baseline/candidate MP4 hashes identical; exact RGB8 input and decoded hashes; matching AAC sample counts/timestamps/PCM |
+| CUDA libx264 CRF14, HEVC NVENC CQ19, H.264 NVENC CQ17, native and cudaMallocAsync | 12 | All six baseline/candidate MP4 hashes identical; exact input and decoded hashes; each codec also identical across allocators |
+| Candidate recovery, copy-then-error and cancellation after actual copy submission | 2 | Four sequences preserved exception identity, settled private stream once, removed partial, no retained registries and successful same-process follow-up; four libx264 outputs identical to CPU/CUDA no-audio baseline |
+
+61 frames at 320x240/60fps per successful correctness or recovery run, including noncontiguous views, non-default CUDA producer stream and final partial batch. 1,464 frames exact pre-encode verification in total. Audio input 48,800 samples/channel at 48kHz, decoded 50,176 samples/channel in all enabled cases; parity not sample-exact duration. Stereo and 3-channel input output files identical (first two channels preserved, not downmixed). CPU/CUDA video-only libx264 output 843,754 bytes, HEVC NVENC 394,349 bytes, H.264 NVENC 544,354 bytes. Recovery libx264 output SHA-256 `73326515d7f39b6cca877ec3d0668fb28eb6b9a2b009906e3923930d633dfd6c`. All CUDA correctness and recovery-success runs returned to initial live Torch allocation 921,600 bytes. Peak CUDA correctness allocations 7.91 MiB baseline; candidate libx264 9.67 MiB and NVENC 7.91 MiB; recovery-success peaks 9.67 MiB. Recovery native allocator reserved 28->52 and 80->104 MiB vs async 32->32 MiB in both success sequences; caching observation, not proof of leak or unlimited stability. No driver fault induced; real copy may have completed before injected Python error. Small single-run correctness timings not treated as controlled performance results.
+
+### Production and sustained throughput (HEVC NVENC CQ19)
+2560x1920/60fps, cudaMallocAsync, same-drive buffered output, one 61-frame warm-up plus three measured repetitions per revision per workload. Separate child per revision; baseline first for each separately invoked group. No pre-encode/decoded RGB8 hashes during benchmarks; independent full decode verifies geometry, count and every timestamp, output hashes checked after timed interval. No fsync or cache controls. Timed construction, generation/enqueue, submission/backpressure and finalization; excludes base pattern preparation and output decode/hash. Asynchronous phase times not isolated device compute.
+
+| Metric | 300 baseline | 300 candidate | 1200 baseline | 1200 candidate |
+|---|---:|---:|---:|---:|
+| Warm-up FPS | 43.956 | 50.463 | 44.417 | 50.499 |
+| Measured FPS 1 | 63.214 | 65.744 | 66.704 | 66.735 |
+| Measured FPS 2 | 65.444 | 66.942 | 66.732 | 68.490 |
+| Measured FPS 3 | 66.087 | 65.217 | 67.286 | 68.675 |
+| Median FPS | 65.444 | 65.744 | 66.732 | 68.490 |
+| Median seconds | 4.584107 | 4.563120 | 17.982338 | 17.520820 |
+| Median init ms | 0.749 | 1.185 | 0.713 | 1.233 |
+| Median generation/enqueue s | 0.075162 | 0.169012 | 0.279767 | 0.688249 |
+| Median put s | 4.271560 | 4.172688 | 17.310059 | 16.593880 |
+| Median finalization s | 0.179688 | 0.181122 | 0.194984 | 0.198377 |
+| Peak allocated MiB | 506.25 | 675.00 | 506.25 | 675.00 |
+| Initial/final allocated MiB (each run) | 56.25 | 56.25 | 56.25 | 56.25 |
+| Maximum reserved MiB | 1056 | 960 | 1376 | 960 |
+| Maximum process peak working set MiB | 1483.90 | 1484.68 | 1484.80 | 1483.63 |
+| Output bytes (each run) | 22011204 | 22011204 | 81547154 | 81547154 |
+
+Median throughput +0.4599% and +2.6341%; neither crosses 5% regression investigation gate. Small samples and fixed revision order do not establish statistically significant speedup. Candidate reserved MiB after warm-up/three repetitions: 800/960/960/960 at both lengths; baseline 1056/1056/1056/1056 (300) and 864/928/1376/1376 (1200). Raw allocator stats only, not device-wide peak VRAM, and process lifetime peak working set includes independent verification. Extra peak live allocation 168.75 MiB equals twelve RGB8 source frames at this geometry, consistent with (not proof of) strong source retention. No duration growth between tested lengths; no inference-wide or indefinite-duration guarantee. All six measured 300-frame outputs SHA-256 `257a2d484473510e6557f39aed5b79dafb9df5fbd13d87cf55fd98f2de51ba50`; all six 1200-frame outputs `68229d59fcd9806d581fb68b229de48c018768ce770f48958d9fc189b4af2eeb`; all four warm-ups `58a0905183ad85a2502c18b6fccdce89ccff2e9f6a01657e04a00e1f7ebeada0`. All frame counts and PTS correct. Total 26 jobs, 1,464 exact-checked frames + 9,000 measured benchmark frames + 244 warm-up frames = 10,708 successful frames. Standalone native acceptance approved; retain owned-handle output and source retention. Re-evaluate high-bandwidth lossless I/O in Stage 3. Stage 1C/1D still needed for actual node and matched-seed inference, saved output and long-video memory checks. No deployment or merge.
