@@ -47,3 +47,6 @@ The loader relies on ComfyUI model management, patchers and quantization operati
 - https://github.com/PedroMarinhoDev/ComfyUI-ReCaVSR/blob/8317694/README.md
 
 Review the actual local tree and inherited tests/CI before implementation. Do not infer current upstream behavior from these historical links.
+
+## Stage 0C testability extraction
+The proposed Stage 0C implementation relocates the existing geometry and schedule helpers and shared temporal constants to `recavsr/scheduling.py`, and the decoded-frame count and `FileFrames` implementation to `recavsr/frame_reader.py`. Existing import names in `session.py`, `dit.py` and `video_io.py` are preserved through imports. The algorithm, two-pass behavior, cache semantics, tensor preparation, encoder and model execution are unchanged. The historical baseline description above continues to describe `a9c5b9b`. CPU tests target the extracted production functions, not a separate implementation. Windows/Linux CI and GPU smoke validation are required before treating the refactor as validated.

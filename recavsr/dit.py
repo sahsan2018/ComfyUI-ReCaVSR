@@ -19,11 +19,10 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention
 
 from .attention import full_attention, rotate_pairs, windowed_attention
 from .cache import KVCache
+from .scheduling import BODY_FRAMES, BODY_LATENTS, PREFIX_FRAMES, PREFIX_LATENTS
 
 TIMESTEP = 1000.0
 PATCH = 2  # tokens are 2x2 latent pixels: one per 32x32 RGB pixels
-PREFIX_LATENTS, BODY_LATENTS = 6, 2  # latent frames per block; the first block is longer
-PREFIX_FRAMES, BODY_FRAMES = 21, 8  # the RGB frames those blocks cover (1 + 4 * (T - 1))
 
 # model_config.json of the release
 CONFIG = dict(in_channels=48, dim=3072, ffn_dim=14336, heads=24, layers=30, freq_dim=256, text_dim=4096, eps=1e-6,

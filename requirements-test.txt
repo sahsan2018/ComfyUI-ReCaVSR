@@ -1,0 +1,12 @@
+# Pinned Python 3.12 test dependencies (Windows/Linux).
+# All eight pins validated by local uv universal resolution against requirements-test.in
+# and this file as constraints; no version or platform-marker changes were required.
+# See docs/TestingGuide.md for the resolution and validation procedure.
+av==16.0.1
+colorama==0.4.6 ; sys_platform == "win32"
+iniconfig==2.1.0
+numpy==2.2.6
+packaging==25.0
+pluggy==1.6.0
+pygments==2.19.2
+pytest==8.4.2

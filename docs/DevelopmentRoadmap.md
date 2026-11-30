@@ -5,13 +5,13 @@ Goal: reliable long-video restoration with continuous ReCaVSR inference, configu
 ## Stage 0A: repository setup — completed
 Fork and separate development checkout established, with upstream `main` and recovery point `local/validated-baseline`. Preserve attribution and licensing. Out of scope: inference changes.
 
-## Stage 0B: project foundation documentation — current
+## Stage 0B: project foundation documentation — completed (PR #1)
 Review source, baseline diff, inherited tests and CI; document observations, limitations and decisions. Acceptance: consistent descriptions and provenance, no production changes, preserve historical records. Out of scope: feature implementation and enabling publishing.
 
-## Stage 0C: testing infrastructure and CPU CI
-Design isolated CPU unit tests and generated-media PyAV integration tests in a development environment separate from EZi. Pytest is preferred subject to design review. Acceptance: reproducible setup and CPU CI, no weights or GPU initialization for isolated tests, clear dependencies and documented commands. Regression: existing GPU parity remains available. Out of scope: package changes in active ComfyUI, publishing workflow changes, model changes.
+## Stage 0C: testing infrastructure and CPU CI — completed (PR #2)
+Design isolated CPU unit tests and generated-media PyAV integration tests in a development environment separate from EZi. Approved design: pytest, separate uv-managed Python 3.12 environment, PyAV and NumPy, Windows/Linux CI, and mechanical extraction of scheduling and file-reader code with original imports preserved. Tensor-level padding tests remain a separate GPU/Torch-enabled path. Completed local Windows and hosted Windows/Ubuntu validation (149 passed, 1 strict xfail on each), independent code review, and GPU smoke comparison of `a9c5b9b` against `2d7d49f`. User accepted comparable visual quality and expected saved frame counts with randomized seeds for this mechanical extraction; numerical parity was not tested. Future inference-facing changes require matched-seed comparison. See BenchmarkResults.md and TestingGuide.md. Acceptance: reproducible setup and CPU CI, no weights or GPU initialization for isolated tests, clear dependencies and documented commands. Regression: existing GPU parity remains available. Out of scope: package changes in active ComfyUI, publishing workflow changes, model changes.
 
-## Stage 1: single-pass EOF-driven input
+## Stage 1: single-pass EOF-driven input — design review
 Replace the count-first workaround for file-backed input with decoded-frame-driven scheduling. Preserve 21-frame prefix, 8-frame subsequent blocks, last-frame padding, actual valid counts and continuous state; metadata is progress guidance only. Retain source frames until corresponding decoder output has been processed, without assuming immediate one-to-one block output. Define and test full-VAE compatibility separately; full-VAE streaming redesign is deferred. Acceptance: one sequential decode, exact output counts, bounded frame and inference-state memory, correct trim, color correction and array/component behavior; no empty inference block. Test missing timestamps, short reads, decode errors, empty inputs, cancellation and cleanup. Cleanup needed for safe Stage 1 is required here. Out of scope: model math and encoder defaults.
 
 ## Stage 2: streaming resource reliability and lifecycle
