@@ -234,16 +234,26 @@ def test_acquire_existing_file_preserved(tmp_path):
     assert path.read_bytes() == b"not ours"
 
 
-def test_acquire_dangling_link_preserved(tmp_path):
+@pytest.mark.parametrize("target_exists", [False, True], ids=["dangling", "existing"])
+def test_acquire_link_preserved(tmp_path, target_exists):
     path = tmp_path / "link.mp4"
-    target = tmp_path / "missing.mp4"
+    target = tmp_path / "target.mp4"
+    if target_exists:
+        target.write_bytes(b"not ours")
     try:
         path.symlink_to(target)
     except (OSError, NotImplementedError):
         pytest.skip("symlink creation not permitted on runner")
     with pytest.raises(FileExistsError):
-        create(path)
-    assert path.is_symlink() and not target.exists()
+        writer = create(path)
+        # If the exclusive-acquisition regression recurs, do not abandon
+        # the unexpectedly created Writer and its worker.
+        writer.abort()
+    assert path.is_symlink()
+    if target_exists:
+        assert target.read_bytes() == b"not ours"
+    else:
+        assert not target.exists()
 
 
 @pytest.mark.parametrize("stage", ["open", "add_video", "add_audio", "allocate", "start", "thread_before", "thread_after"])

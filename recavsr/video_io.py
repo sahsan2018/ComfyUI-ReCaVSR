@@ -126,8 +126,18 @@ class Writer:
                 with _QUARANTINE_LOCK:
                     if key in _QUARANTINED:
                         raise RuntimeError(f"ReCaVSR: CUDA Writer on device {key} is quarantined; restart the backend.")
+            # Windows exclusive creation can follow a dangling symlink.
+            # Reject any existing directory entry first (including links).
+            # This assumes the trusted temp namespace is not concurrently
+            # replaced; x+b still provides exclusive regular-file creation.
+            try:
+                os.lstat(self.path)
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileExistsError(f"ReCaVSR: Writer output already exists: {self.path}")
             # Keep the same exclusive handle for PyAV, rather than reopening
-            # a reserved filename. Never remove a pre-existing destination.
+            # a reserved filename.
             self._handle = open(self.path, "x+b")
             self._owned_path = True
             self._identity = self._file_identity(os.fstat(self._handle.fileno()))
