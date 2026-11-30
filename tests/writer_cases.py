@@ -716,7 +716,7 @@ def test_quarantine_event_failure_recoverable_after_stream_settle(monkeypatch, t
 
 
 @pytest.mark.parametrize("phase", ["ready_record", "wait_event", "copy", "done_create",
-                                   "done_record", "context_exit", "record_stream", None])
+                                   "done_record", "context_exit", "record_stream", None, "lifetime"])
 def test_submit_real_adapter_event_order_and_partial_transfer(monkeypatch, tmp_path, phase):
     # Execute the actual adapter methods with a small fake Torch/native boundary.
     # No CUDA or Torch import: this checks ordering and ownership, not native DMA.
@@ -725,6 +725,8 @@ def test_submit_real_adapter_event_order_and_partial_transfer(monkeypatch, tmp_p
     fake_output(monkeypatch)
     error = Cancelled(str(phase))
     calls = []
+    waiting, complete = threading.Event(), threading.Event()
+    encoding, encoded = threading.Event(), threading.Event()
 
     def operation(name):
         calls.append(name)
@@ -767,6 +769,9 @@ def test_submit_real_adapter_event_order_and_partial_transfer(monkeypatch, tmp_p
         def synchronize(self):
             assert self.name == "done"
             operation("done_wait")
+            if phase == "lifetime":
+                waiting.set()
+                wait(complete)
 
     class Stream:
         def wait_event(self, event):
@@ -822,7 +827,43 @@ def test_submit_real_adapter_event_order_and_partial_transfer(monkeypatch, tmp_p
     path = tmp_path / "adapter.mp4"
     writer = create(path)
     source = Tensor(batch(), "cuda:0")
-    if phase is None:
+    if phase == "lifetime":
+        # Gate INSIDE the actual adapter's wait() call, not around a fake
+        # adapter or at the Writer's call site. No caller-owned tensor
+        # reference may survive while the fake CUDA event is blocked.
+        source_ref = weakref.ref(source)
+        buffer_ref = weakref.ref(writer._ledger[0].buffer)
+        original_encode = writer._encode_slot
+
+        def blocked_encode(slot):
+            encoding.set()
+            wait(encoded)
+            original_encode(slot)
+
+        monkeypatch.setattr(writer, "_encode_slot", blocked_encode)
+        try:
+            writer.put(source)
+            del source
+            wait(waiting)
+            gc.collect()
+            assert source_ref() is not None, "source released before actual adapter wait completed"
+            assert buffer_ref() is not None
+            assert writer._ledger[0].state == "worker"
+            assert writer.free.qsize() == 2
+            complete.set()
+            wait(encoding)
+            gc.collect()
+            assert source_ref() is None
+            assert buffer_ref() is not None
+            assert writer.free.qsize() == 2
+        finally:
+            complete.set()
+            encoded.set()
+            writer.finish()
+        assert writer.state == "FINISHED"
+        assert writer not in vio._ACTIVE
+        assert writer.encoded_count == 4
+    elif phase is None:
         writer.put(source)
         writer.finish()
         assert calls == ["ready_create", "ready_record", "wait_event", "copy",
@@ -1254,3 +1295,329 @@ def test_success_exact_encoder_configuration(monkeypatch, tmp_path):
         writer.put(batch(1))
         writer.close()
         assert calls[-1] == (codec, {"rate": Fraction(30000, 1001), "options": options})
+
+
+@pytest.mark.parametrize("operation", ["put", "finish", "abort", "constructor"])
+def test_quarantine_abort_invocation_interruption(monkeypatch, tmp_path, operation):
+    # Inject at the call boundary, before any abort state transition.
+    # Retained resources must not depend on reaching the function body.
+    fake_output(monkeypatch)
+    path = tmp_path / "abort-entry.mp4"
+    primary = Cancelled("operation")
+    cleanup_error = KeyboardInterrupt("abort entry")
+    original_abort = vio.Writer._abort_internal
+    original_copy = Transfer.copy
+    interrupted = []
+
+    def fail_copy(self, slot):
+        original_copy(self, slot)
+        raise primary
+
+    def interrupt(self):
+        if self.path == str(path) and not interrupted:
+            interrupted.append(self)
+            raise cleanup_error
+        return original_abort(self)
+
+    def cancel():
+        raise primary
+
+    monkeypatch.setattr(vio.Writer, "_abort_internal", interrupt)
+    if operation == "constructor":
+        def fail_allocate(self):
+            raise primary
+
+        monkeypatch.setattr(Transfer, "allocate", fail_allocate)
+        with pytest.raises(Cancelled) as caught:
+            create(path, device=0)
+        writer = interrupted[0]
+    else:
+        writer = create(path, device=0)
+        if operation == "put":
+            monkeypatch.setattr(Transfer, "copy", fail_copy)
+            with pytest.raises(Cancelled) as caught:
+                writer.put(batch())
+        elif operation == "finish":
+            writer.put(batch(1))
+            writer._check_cancel = cancel
+            with pytest.raises(Cancelled) as caught:
+                writer.finish()
+        else:
+            with pytest.raises(KeyboardInterrupt) as caught:
+                writer.abort()
+    assert caught.value is (cleanup_error if operation == "abort" else primary)
+    assert writer.error is caught.value
+    assert writer.state == "ABORTED"
+    assert writer._abort_requested
+    assert writer in vio._ACTIVE
+    assert writer.container is not None and not writer._handle.closed
+    assert path.exists()
+    if operation == "put":
+        assert writer._ledger[0].possible
+        assert writer._ledger[0].source is not None
+        assert writer._transfer.settles == 0
+    if writer.thread is not None:
+        wait(writer._ack)
+        writer.thread.join(5)
+        assert not writer.thread.is_alive()
+    with pytest.raises(RuntimeError, match="quarantined"):
+        create(tmp_path / "blocked.mp4", device=0)
+    assert not (tmp_path / "blocked.mp4").exists()
+    assert_same_error(writer, caught.value)
+    # Test-only recovery: the fake transfer can be settled and the interrupted
+    # method was never entered. Production deliberately does not retry abort.
+    original_abort(writer)
+    assert writer not in vio._ACTIVE and not path.exists()
+
+
+def test_quarantine_interruption_between_abort_state_and_stop_flag(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    path = tmp_path / "abort-transition.mp4"
+    writer = create(path, device=0)
+    primary = Cancelled("operation")
+    secondary = KeyboardInterrupt("before abort flag")
+    original_copy = Transfer.copy
+    original_setattr = vio.Writer.__setattr__
+    interrupted = []
+
+    def fail_copy(self, slot):
+        original_copy(self, slot)
+        raise primary
+
+    def setattr_once(self, name, value):
+        if self is writer and name == "_abort_requested" and self.state == "ABORTING" and not interrupted:
+            interrupted.append(True)
+            raise secondary
+        original_setattr(self, name, value)
+
+    monkeypatch.setattr(Transfer, "copy", fail_copy)
+    monkeypatch.setattr(vio.Writer, "__setattr__", setattr_once)
+    with pytest.raises(Cancelled) as caught:
+        writer.put(batch())
+    assert caught.value is primary and writer.error is primary
+    assert interrupted and writer.state == "ABORTED"
+    assert writer in vio._ACTIVE and writer._ledger[0].possible
+    assert writer._transfer.settles == 0
+    assert writer._abort_requested
+    wait(writer._ack)
+    with pytest.raises(RuntimeError, match="quarantined"):
+        create(tmp_path / "blocked.mp4", device=0)
+    writer._abort_internal()
+    assert writer not in vio._ACTIVE and not path.exists()
+
+
+def test_quarantine_recorded_failure_blocks_admission_before_abort_transition(monkeypatch, tmp_path):
+    fake_output(monkeypatch)
+    path = tmp_path / "failed-open.mp4"
+    writer = create(path, device=0)
+    primary = Cancelled("copy")
+    original_copy = Transfer.copy
+    original_abort = writer._abort_internal
+    checks = []
+
+    def fail_copy(self, slot):
+        original_copy(self, slot)
+        raise primary
+
+    def probe_before_abort():
+        assert writer.state == "OPEN" and not writer._abort_requested
+        assert writer.error is primary and writer._ledger[0].possible
+        blocked_path = tmp_path / "blocked.mp4"
+        # This is the precise admission window; testing only after the
+        # fallback marks ABORTED would miss the defective predicate.
+        admitted = None
+        try:
+            admitted = create(blocked_path, device=0)
+        except RuntimeError as error:
+            assert "quarantined" in str(error)
+            checks.append(True)
+        finally:
+            if admitted is not None:
+                admitted.abort()
+        assert not blocked_path.exists()
+        original_abort()
+
+    monkeypatch.setattr(Transfer, "copy", fail_copy)
+    monkeypatch.setattr(writer, "_abort_internal", probe_before_abort)
+    with pytest.raises(Cancelled) as caught:
+        writer.put(batch())
+    assert caught.value is primary
+    assert checks == [True]
+    assert_aborted(writer, path)
+    assert not vio._QUARANTINED
+    healthy = create(tmp_path / "healthy.mp4", device=0)
+    # Restore transfer boundary for the next healthy Writer.
+    monkeypatch.setattr(Transfer, "copy", original_copy)
+    healthy.put(batch(1))
+    healthy.finish()
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_finalize_registry_removal_interrupted_before_commit(monkeypatch, tmp_path, phase):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "registry-removal.mp4"
+    writer = create(path, device=0)
+    writer.put(batch(1))
+    error = KeyboardInterrupt("registry " + phase)
+    original = writer._release_owner
+    attempts = []
+
+    def interrupted():
+        attempts.append(writer.state)
+        if len(attempts) == 1:
+            assert writer.state == "FINISHING" and writer._owned_path
+            assert writer.container is None and writer._handle is None
+            assert writer._ack.is_set() and writer._device_safe
+            if phase == "after":
+                original()
+            raise error
+        original()
+
+    monkeypatch.setattr(writer, "_release_owner", interrupted)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        writer.finish()
+    assert caught.value is error and writer.error is error
+    assert_aborted(writer, path)
+    assert attempts == ["FINISHING", "ABORTING"]
+    assert containers[0].close_count == 1
+    assert not vio._QUARANTINED
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_finalize_single_success_commit_boundary(monkeypatch, tmp_path, phase):
+    containers = fake_output(monkeypatch)
+    path = tmp_path / "commit-boundary.mp4"
+    writer = create(path, device=0)
+    writer.put(batch(1))
+    error = KeyboardInterrupt("success " + phase)
+    original_setattr = vio.Writer.__setattr__
+    interrupted = []
+
+    def setattr_once(self, name, value):
+        if self is writer and name == "state" and value == "FINISHED" and not interrupted:
+            interrupted.append(True)
+            assert writer not in vio._ACTIVE and writer._device_safe
+            assert writer.container is None and writer._handle is None
+            assert writer._owned_path and path.exists()
+            if phase == "after":
+                original_setattr(self, name, value)
+            raise error
+        original_setattr(self, name, value)
+
+    monkeypatch.setattr(vio.Writer, "__setattr__", setattr_once)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        writer.finish()
+    assert interrupted and caught.value is error
+    assert containers[0].close_count == 1
+    if phase == "before":
+        assert_aborted(writer, path)
+        assert writer.error is error
+        assert_same_error(writer, error)
+    else:
+        assert writer.state == "FINISHED"
+        assert writer.error is None and path.exists()
+        writer.abort()
+        writer.close()
+        writer.finish()
+        # Even direct internal partial removal must respect the commit.
+        writer._remove_partial()
+        assert path.exists() and containers[0].close_count == 1
+    assert writer not in vio._ACTIVE and not vio._QUARANTINED
+
+
+@pytest.mark.parametrize("phase", ["before_ack", "after_ack"])
+def test_quarantine_interruption_at_worker_ack_boundary(monkeypatch, tmp_path, phase):
+    fake_output(monkeypatch)
+    path = tmp_path / "ack-boundary.mp4"
+    writer = create(path, device=0)
+    primary = Cancelled("copy")
+    interruption = KeyboardInterrupt(phase)
+    original_copy = Transfer.copy
+    original_wait = writer._wait_abort
+    entered, release = threading.Event(), threading.Event()
+    # Hold the worker inside a controlled Python gate until the test permits
+    # relinquishment. Use the real worker entry and its acknowledgement.
+    original_encode = writer._encode_slot
+    def blocked_encode(slot):
+        entered.set()
+        wait(release)
+        original_encode(slot)
+
+    monkeypatch.setattr(writer, "_encode_slot", blocked_encode)
+    writer.put(batch(1))
+    wait(entered)
+
+    def fail_copy(self, slot):
+        original_copy(self, slot)
+        raise primary
+
+    def interrupted_wait():
+        if phase == "after_ack":
+            release.set()
+            assert original_wait()
+            assert writer._ack.is_set()
+        else:
+            assert not writer._ack.is_set()
+        raise interruption
+
+    monkeypatch.setattr(Transfer, "copy", fail_copy)
+    monkeypatch.setattr(writer, "_wait_abort", interrupted_wait)
+    try:
+        with pytest.raises(Cancelled) as caught:
+            writer.put(batch())
+        assert caught.value is primary
+        assert writer in vio._ACTIVE and writer.state == "ABORTED"
+        assert writer.container is not None and not writer._handle.closed
+        assert writer._transfer.settles == 0
+        assert any(slot.possible for slot in writer._ledger)
+        with pytest.raises(RuntimeError, match="quarantined"):
+            create(tmp_path / "blocked.mp4", device=0)
+    finally:
+        release.set()
+    wait(writer._ack)
+    monkeypatch.setattr(writer, "_wait_abort", original_wait)
+    writer._abort_internal()
+    assert writer not in vio._ACTIVE and not path.exists()
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_quarantine_interrupted_publication_retains_active_ownership(monkeypatch, tmp_path, phase):
+    fake_output(monkeypatch)
+    path = tmp_path / "publication.mp4"
+    writer = create(path, device=0)
+    primary = Cancelled("copy")
+    original_copy = Transfer.copy
+    original_retain = writer._retain_unsettled
+
+    def fail_copy(self, slot):
+        original_copy(self, slot)
+        raise primary
+
+    def fail_settle(self):
+        raise OSError("indeterminate completion")
+
+    def interrupt_publication(**kwargs):
+        assert writer._ack.is_set()
+        assert writer in vio._ACTIVE
+        assert writer._ledger[0].possible
+        if phase == "after":
+            original_retain(**kwargs)
+        raise KeyboardInterrupt("quarantine publication " + phase)
+
+    monkeypatch.setattr(Transfer, "copy", fail_copy)
+    monkeypatch.setattr(Transfer, "settle", fail_settle)
+    monkeypatch.setattr(writer, "_retain_unsettled", interrupt_publication)
+    with pytest.raises(Cancelled) as caught:
+        writer.put(batch())
+    assert caught.value is primary
+    assert writer.state == "ABORTED" and writer in vio._ACTIVE
+    assert writer._transfer is not None and writer._ledger[0].source is not None
+    assert (0 in vio._QUARANTINED) == (phase == "after")
+    assert writer.container is not None and not writer._handle.closed
+    with pytest.raises(RuntimeError, match="quarantined"):
+        create(tmp_path / "blocked.mp4", device=0)
+    # Only simulated transfers: explicitly dispose of test resources.
+    writer._close_outputs()
+    writer._remove_partial()
+    writer._release_owner()
+    vio._QUARANTINED.clear()

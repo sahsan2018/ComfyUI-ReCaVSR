@@ -124,15 +124,21 @@ class Writer:
         self._transfer = None
         self._handle = self.container = self.thread = None
         self._identity = None
+        # Acquisition/removal bookkeeping, not a second success flag.
+        # FINISHED is the sole commit of output ownership to the caller.
         self._owned_path = False
         self.submitted_count = self.encoded_count = 0
         try:
             self._transfer = TorchTransfers(device, width, height, chunk)
             self._device_key = key = self._transfer.device_key
+            # Registry -> error lock is the only nested lock order here.
+            # Error publication never acquires the registry lock. In particular,
+            # a recorded failure must block admission even before abort entry.
             with _QUARANTINE_LOCK:
                 if key is not None and (key in _QUARANTINED or any(
                         other._device_key == key and not other._device_safe
-                        and other.state in ("ABORTING", "ABORTED") for other in _ACTIVE)):
+                        and (other.error is not None or other._abort_requested
+                             or other.state in ("ABORTING", "ABORTED")) for other in _ACTIVE)):
                     raise RuntimeError(f"ReCaVSR: CUDA Writer on device {key} is quarantined; restart the backend.")
                 _ACTIVE.add(self)
                 self._device_safe = key is None
@@ -168,9 +174,12 @@ class Writer:
             self._allowed = True
             self._gate.set()
         except BaseException as error:
-            self._remember(error)
-            self._abort_internal()
-            raise self.error
+            primary = self._remember(error)
+            try:
+                self._abort_internal()
+            except BaseException as cleanup_error:
+                self._abort_interrupted(cleanup_error)
+            raise primary
 
     @staticmethod
     def _file_identity(stat):
@@ -278,9 +287,12 @@ class Writer:
                     self.work.put_nowait(index)
                     self.submitted_count += count
             except BaseException as error:
-                self._remember(error)
-                self._abort_internal()
-                raise self.error
+                primary = self._remember(error)
+                try:
+                    self._abort_internal()
+                except BaseException as cleanup_error:
+                    self._abort_interrupted(cleanup_error)
+                raise primary
 
     def _worker_entry(self):
         try:
@@ -407,7 +419,7 @@ class Writer:
             raise RuntimeError("ReCaVSR: output path identity changed; preserving replacement.")
 
     def _remove_partial(self):
-        if not self._owned_path:
+        if self.state == "FINISHED" or not self._owned_path:
             return
         try:
             self._check_path()
@@ -440,9 +452,9 @@ class Writer:
     def _abort_internal(self):
         # _ACTIVE already owns this Writer. Unexpected cleanup interruption
         # must leave it there, not depend on successful emergency allocation.
-        self.state = "ABORTING"
-        self._abort_requested = True
         try:
+            self.state = "ABORTING"
+            self._abort_requested = True
             if not self._wait_abort():
                 # Never close PyAV or release memory without worker ownership.
                 self._retain_unsettled(worker=True)
@@ -476,10 +488,22 @@ class Writer:
                 # owner; no device lockout if worker and transfer are settled.
                 self._report_retained()
         except BaseException as error:
-            self._secondary(error)
-            self._report_retained()
+            self._abort_interrupted(error)
         finally:
             self.state = "ABORTED"
+
+    def _abort_interrupted(self, error):
+        """Caller-side guard for a failure escaping even the abort entry.
+
+        Independent registration predates cleanup. Do not retry possibly
+        effective native operations here. Stop cooperatively, retain the owner,
+        and leave the first error intact. Admission also checks recorded
+        failure, so it does not depend on these lifecycle assignments.
+        """
+        self._secondary(error)
+        self._abort_requested = True
+        self.state = "ABORTED"
+        self._report_retained()
 
     def _report_retained(self):
         message = "ReCaVSR: Writer cleanup incomplete; unresolved resources retained until backend restart."
@@ -496,7 +520,10 @@ class Writer:
         with self._operation():
             if self.state in ("ABORTED", "FINISHED"):
                 return
-            self._abort_internal()
+            try:
+                self._abort_internal()
+            except BaseException as cleanup_error:
+                self._abort_interrupted(cleanup_error)
             self._raise_error()
 
     def finish(self):
@@ -537,13 +564,22 @@ class Writer:
                 self._device_safe = True
                 self._ledger.clear()
                 self._transfer = None
-                self._owned_path = False
-                self.state = "FINISHED"
+                # Keep acquisition bookkeeping intact through registry
+                # removal. All resources are settled, but the output is not
+                # committed until the following single state assignment.
                 self._release_owner()
+                self.state = "FINISHED"
             except BaseException as error:
-                self._remember(error)
-                self._abort_internal()
-                raise self.error
+                if self.state == "FINISHED":
+                    # Interruption after the commit is visible to the caller,
+                    # but cannot roll back a successfully committed output.
+                    raise
+                primary = self._remember(error)
+                try:
+                    self._abort_internal()
+                except BaseException as cleanup_error:
+                    self._abort_interrupted(cleanup_error)
+                raise primary
 
     def close(self):
         """Compatibility alias for successful finalization."""
