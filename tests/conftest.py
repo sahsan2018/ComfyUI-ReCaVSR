@@ -34,11 +34,17 @@ class VideoInput:
 
 @pytest.fixture
 def make_video(tmp_path):
-    """Generate tiny FFV1/bgr0 clips with unique RGB8 patterns and exact 25fps timestamps."""
+    """Generate tiny FFV1/bgr0 clips with RGB8 patterns and exact 25fps timestamps.
+
+    unique_ids encodes the frame index in one RGB pixel (24 bits); the
+    default preserves the historical red-channel pattern, which repeats at 256.
+    """
     serial = 0
 
-    def make(count, *, start=0, duration=0, metadata_count=None, pts_offset=0):
+    def make(count, *, start=0, duration=0, metadata_count=None, pts_offset=0, unique_ids=False):
         nonlocal serial
+        if unique_ids and count > 2**24:
+            raise ValueError("unique_ids supports at most 2**24 frames")
         path = tmp_path / f"fixture-{serial}.mkv"
         serial += 1
         frames = []
@@ -53,6 +59,8 @@ def make_video(tmp_path):
                 rgb[..., 0] = i % 256
                 rgb[..., 1] = np.arange(16, dtype=np.uint8)
                 rgb[..., 2] = np.arange(16, dtype=np.uint8)[:, None] + 100
+                if unique_ids:
+                    rgb[0, 0] = [i & 0xFF, (i >> 8) & 0xFF, (i >> 16) & 0xFF]
                 frames.append(rgb)
                 frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
                 frame.pts = i + pts_offset

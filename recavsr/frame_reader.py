@@ -169,20 +169,21 @@ class SequentialFrameReader:
             return None
 
         frames = []
+        reached_eof = False
         try:
             while len(frames) < limit:
                 # Only exhaustion of the decoder itself is normal EOF.
                 try:
                     frame = next(self._frames)
                 except StopIteration:
-                    self.eof = True
+                    reached_eof = True
                     break
                 pts = frame.pts
                 if pts is not None:
                     if pts < self._start_pts:
                         continue
                     if self._end_pts is not None and pts >= self._end_pts:
-                        self.eof = True
+                        reached_eof = True
                         break
 
                 rgb = frame.to_ndarray(format="rgb24")
@@ -198,13 +199,18 @@ class SequentialFrameReader:
                     )
                 frames.append(rgb)
 
+            # Publish terminal exhaustion only after the read succeeds.
+            # Allocation can fail even after reaching the final boundary.
             if not frames:
+                self.eof = reached_eof
                 return None
             result = np.stack(frames)
             self.decoded_count += len(result)
+            self.eof = reached_eof
             return result
         except BaseException:
             self.failed = True
+            self.eof = False
             raise
 
     def close(self):
@@ -221,7 +227,12 @@ class SequentialFrameReader:
         try:
             self.close()
         except BaseException:
-            log.exception("ReCaVSR: secondary error closing sequential video reader")
+            # Diagnostic handlers can fail too. This helper only runs while
+            # preserving an existing primary exception.
+            try:
+                log.exception("ReCaVSR: secondary error closing sequential video reader")
+            except BaseException:
+                pass
 
     def __enter__(self):
         return self

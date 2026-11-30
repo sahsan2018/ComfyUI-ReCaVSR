@@ -1,6 +1,7 @@
 from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
+import weakref
 
 import av
 import numpy as np
@@ -18,7 +19,7 @@ def collect(reader):
 
 @pytest.mark.parametrize("count", [1, 20, 21, 22, 28, 29, 30, 37, 601])
 def test_one_video_decode_traversal(make_video, monkeypatch, count):
-    video, expected = make_video(count, metadata_count=100000)
+    video, expected = make_video(count, metadata_count=100000, unique_ids=True)
     real_open = av.open
     calls = {"open": 0, "decode": 0}
 
@@ -45,6 +46,10 @@ def test_one_video_decode_traversal(make_video, monkeypatch, count):
         assert reader.eof
         assert reader.read(1) is None
     np.testing.assert_array_equal(actual, expected)
+    # Independently recover frame IDs, including those more than 256 apart.
+    pixel = actual[:, 0, 0].astype(np.uint32)
+    identities = pixel[:, 0] + 256 * pixel[:, 1] + 65536 * pixel[:, 2]
+    np.testing.assert_array_equal(identities, np.arange(count, dtype=np.uint32))
     assert calls == {"open": 1, "decode": 1}
     assert video.count_calls == 0
     video.path.unlink()
@@ -144,3 +149,43 @@ def test_replay_same_resolved_trim_and_borrowed_source(make_video, use_buffer):
     finally:
         if buffer is not None:
             buffer.close()
+
+
+def test_reader_does_not_retain_returned_array(make_video):
+    video, expected = make_video(30)
+    with SequentialFrameReader(ResolvedVideoInput.resolve(video)) as reader:
+        first = reader.read(21)
+        np.testing.assert_array_equal(first, expected[:21])
+        reference = weakref.ref(first)
+        del first
+        assert reference() is None
+        assert not reader.eof
+        np.testing.assert_array_equal(reader.read(8), expected[21:29])
+        np.testing.assert_array_equal(reader.read(8), expected[29:])
+        assert reader.eof and reader.decoded_count == 30
+
+
+def test_early_close_leaves_borrowed_buffer_reusable(make_video):
+    video, expected = make_video(40)
+    with BytesIO(video.path.read_bytes()) as buffer:
+        class BufferInput:
+            def get_stream_source(self):
+                buffer.seek(0)
+                return buffer
+
+            def get_active_trim_window(self):
+                return video.get_active_trim_window()
+
+            def get_frame_rate(self):
+                return video.get_frame_rate()
+
+        spec = ResolvedVideoInput.resolve(BufferInput())
+        with SequentialFrameReader(spec) as first:
+            np.testing.assert_array_equal(first.read(21), expected[:21])
+            assert not first.eof
+            assert first.decoded_count == 21
+        assert first.closed and not buffer.closed
+        with SequentialFrameReader(spec) as replay:
+            np.testing.assert_array_equal(collect(replay), expected)
+            assert replay.eof and replay.decoded_count == 40
+        assert not buffer.closed

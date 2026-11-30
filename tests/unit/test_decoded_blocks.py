@@ -71,6 +71,7 @@ def test_lazy_and_does_not_retain_prior_array_during_next_read():
     previous = None
     seen = 0
     high_water = 0
+    yielded = 0
 
     def read(limit):
         if previous is not None:
@@ -83,6 +84,9 @@ def test_lazy_and_does_not_retain_prior_array_during_next_read():
         block = next(blocks, None)
         if block is None:
             break
+        yielded += 1
+        assert len(source.requests) == yielded
+        assert source.requests[-1] == (21 if yielded == 1 else 8)
         assert ids(block.frames) == list(range(seen, seen + block.valid))
         seen += block.valid
         high_water = max(high_water, block.valid)
@@ -91,6 +95,7 @@ def test_lazy_and_does_not_retain_prior_array_during_next_read():
     assert previous() is None
     assert seen == 10001
     assert high_water == 21
+    assert source.offset == seen
 
 
 def test_exact_reference_slice_is_view():
@@ -113,6 +118,10 @@ def test_invalid_reference_range_rejected(start, stop):
     np.empty((1, 2, 3, 4), dtype=np.uint8),
     np.empty((1, 2, 3, 3), dtype=np.float32),
     np.empty((1, 0, 3, 3), dtype=np.uint8),
+    np.empty((2, 3, 3), dtype=np.uint8),
+    np.empty((1, 2, 3, 3, 1), dtype=np.uint8),
+    None,
+    [[[[0, 0, 0]]]],
 ])
 def test_invalid_block_rejected(frames):
     with pytest.raises(ValueError, match="block must contain"):
@@ -138,3 +147,51 @@ def test_reader_error_is_not_eof():
 
     with pytest.raises(RuntimeError, match="synthetic read failure"):
         next(iter_decoded_blocks(read))
+
+
+def test_close_suspended_iterator_releases_array():
+    source = Source(37)
+    iterator = iter_decoded_blocks(source.read)
+    block = next(iterator)
+    reference = weakref.ref(block.frames)
+    del block
+    assert reference() is not None
+    assert source.requests == [21]
+    iterator.close()
+    assert reference() is None
+    assert source.requests == [21]
+
+
+def test_caller_held_view_extends_array_lifetime():
+    source = Source(37)
+    iterator = iter_decoded_blocks(source.read)
+    block = next(iterator)
+    reference = weakref.ref(block.frames)
+    view = block.references(0, 1)
+    del block
+    iterator.close()
+    assert reference() is not None
+    assert ids(view) == [0]
+    del view
+    assert reference() is None
+
+
+@pytest.mark.parametrize("start", [-1, True, False, 0.0, 0j, np.int64(0), np.array([0]), "0"])
+def test_invalid_start_type_or_value(start):
+    with pytest.raises(ValueError, match="block start must be a nonnegative integer"):
+        DecodedBlock(start, pixels(0, 1), 21)
+
+
+@pytest.mark.parametrize("length", [21.0, 21+0j, np.array([21]), np.int64(21), True, False, "21"])
+def test_noninteger_model_length_rejected(length):
+    with pytest.raises(ValueError, match="model block length must be an integer"):
+        DecodedBlock(0, pixels(0, 1), length)
+
+
+@pytest.mark.parametrize("bound", [False, True, 0.0, 1.0, 0j, np.int64(1), np.array([1]), "1"])
+@pytest.mark.parametrize("which", ["start", "stop"])
+def test_noninteger_reference_bounds_rejected(bound, which):
+    block = DecodedBlock(0, pixels(0, 21), 21)
+    start, stop = (bound, 2) if which == "start" else (0, bound)
+    with pytest.raises(ValueError, match="source reference bounds must be integers"):
+        block.references(start, stop)

@@ -196,3 +196,81 @@ def test_successful_context_surfaces_close_error(monkeypatch):
         with SequentialFrameReader(resolved(monkeypatch, container)):
             pass
     assert container.close_calls == 1
+
+
+@pytest.mark.parametrize("boundary", ["exhaustion", "trim"])
+def test_failed_final_stack_does_not_publish_eof(monkeypatch, boundary):
+    frames = [Frame(0, 0), Frame(1, 1)]
+    if boundary == "trim":
+        frames += [Frame(2, 2), Frame(None, 3)]
+    container = Container(frames)
+    duration = Fraction(2, 25) if boundary == "trim" else 0
+    error = MemoryError("synthetic stack allocation failure")
+    spec = resolved(monkeypatch, container, duration=duration)
+    with SequentialFrameReader(spec) as reader:
+        assert reader.read(1)[:, 0, 0, 0].tolist() == [0]
+
+        def fail_stack(frames):
+            assert len(frames) == 1
+            # Exhaustion was discovered but has not been published yet.
+            assert not reader.eof
+            raise error
+
+        monkeypatch.setattr(frame_reader.np, "stack", fail_stack)
+        with pytest.raises(MemoryError) as caught:
+            reader.read(8)
+        assert caught.value is error
+        assert reader.failed and not reader.eof
+        assert reader.decoded_count == 1
+        assert container.fetched == (3 if boundary == "trim" else 2)
+        with pytest.raises(RuntimeError, match="failed video reader"):
+            reader.read(1)
+    assert container.close_calls == 1
+
+
+@pytest.mark.parametrize("phase", ["decode", "conversion"])
+def test_read_baseexception_poisoning_and_cleanup(monkeypatch, phase):
+    error = Cancelled("read cancelled")
+    if phase == "decode":
+        container = Container([Frame(0, 0)], decode_error=error)
+    else:
+        container = Container([Frame(0, 0), Frame(1, 1, failure=error)])
+    with pytest.raises(Cancelled) as caught:
+        with SequentialFrameReader(resolved(monkeypatch, container)) as reader:
+            try:
+                reader.read(21)
+            finally:
+                assert reader.failed and not reader.eof
+                assert reader.decoded_count == 0
+    assert caught.value is error
+    assert container.close_calls == 1
+
+
+@pytest.mark.parametrize("phase", ["constructor", "body"])
+@pytest.mark.parametrize("logging_fails", [False, True])
+def test_cleanup_preserves_primary_identity_even_if_reporting_fails(
+        monkeypatch, caplog, phase, logging_fails):
+    primary = Cancelled("primary cancellation")
+    secondary = OSError("secondary close failure")
+    container = Container([], seek_error=primary if phase == "constructor" else None,
+                          close_error=secondary)
+    spec = resolved(monkeypatch, container, start=Fraction(1, 25))
+    reporting_attempts = []
+
+    if logging_fails:
+        def fail_report(*args, **kwargs):
+            reporting_attempts.append(args)
+            raise OSError("synthetic logging failure")
+
+        monkeypatch.setattr(frame_reader.log, "exception", fail_report)
+
+    with pytest.raises(Cancelled) as caught:
+        with SequentialFrameReader(spec):
+            assert phase == "body"
+            raise primary
+    assert caught.value is primary
+    assert container.close_calls == 1
+    if logging_fails:
+        assert len(reporting_attempts) == 1
+    else:
+        assert "secondary error closing sequential video reader" in caplog.text
