@@ -83,6 +83,13 @@ class _Slot:
         self.source = self.ready = self.done = None
 
 
+@dataclass(frozen=True)
+class CommittedOutput:
+    """Handle-derived identity of a successfully committed temporary output."""
+    path: str
+    identity: tuple[int, int]
+
+
 class Writer:
     """Single-producer RGB8 MP4 writer with a fixed ownership ledger.
 
@@ -184,6 +191,13 @@ class Writer:
     @staticmethod
     def _file_identity(stat):
         return stat.st_dev, stat.st_ino
+
+    @property
+    def committed_output(self):
+        """Expose the existing sole success commit, without changing ownership."""
+        if self.state == "FINISHED":
+            return CommittedOutput(self.path, self._identity)
+        return None
 
     @property
     def error(self):

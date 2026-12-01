@@ -82,6 +82,7 @@ def wait(event):
 
 def assert_aborted(writer, path, *, uncertain_container=False):
     assert writer.state == "ABORTED"
+    assert writer.committed_output is None
     assert writer._ack.is_set()
     assert not writer.thread.is_alive()
     assert not path.exists()
@@ -153,11 +154,21 @@ def test_success_real_disk_video_and_audio(tmp_path):
     path = tmp_path / "real.mp4"
     audio = (np.zeros((1, 24960), dtype=np.float32), 48000)
     writer = create(path, audio=audio)
+    assert writer.committed_output is None
+    identity = writer._identity
     for first in range(0, 13, 4):
         values = [32 + i * 12 for i in range(first, min(first + 4, 13))]
         writer.put(np.stack([batch(1, value)[0] for value in values]))
     writer.close()
     assert writer.state == "FINISHED"
+    output = writer.committed_output
+    assert output == vio.CommittedOutput(str(path), identity)
+    assert output.identity == (path.stat().st_dev, path.stat().st_ino)
+    from dataclasses import FrozenInstanceError
+    with pytest.raises(FrozenInstanceError):
+        output.path = "replacement"
+    with pytest.raises(AttributeError):
+        writer.committed_output = None
     assert writer.submitted_count == writer.encoded_count == 13
     assert writer._ack.is_set() and not writer.thread.is_alive()
     writer.finish()
@@ -1499,8 +1510,10 @@ def test_finalize_single_success_commit_boundary(monkeypatch, tmp_path, phase):
             assert writer not in vio._ACTIVE and writer._device_safe
             assert writer.container is None and writer._handle is None
             assert writer._owned_path and path.exists()
+            assert writer.committed_output is None
             if phase == "after":
                 original_setattr(self, name, value)
+                assert writer.committed_output == vio.CommittedOutput(str(path), writer._identity)
             raise error
         original_setattr(self, name, value)
 
@@ -1516,6 +1529,7 @@ def test_finalize_single_success_commit_boundary(monkeypatch, tmp_path, phase):
     else:
         assert writer.state == "FINISHED"
         assert writer.error is None and path.exists()
+        assert writer.committed_output == vio.CommittedOutput(str(path), writer._identity)
         writer.abort()
         writer.close()
         writer.finish()
@@ -1621,3 +1635,145 @@ def test_quarantine_interrupted_publication_retains_active_ownership(monkeypatch
     writer._remove_partial()
     writer._release_owner()
     vio._QUARANTINED.clear()
+
+
+
+def _pipeline_real_writer(tmp_path, prepared, *, decoder="flashdecoder", color="adain",
+                          fail_commit=None, monkeypatch=None):
+    """Real pipeline/reader/Writer with only tensor operations and transfers faked."""
+    from contextlib import nullcontext
+    from recavsr.pipeline import Runtime, run_upscale
+
+    path = tmp_path / "pipeline.mp4"
+    writers = []
+    captured = []
+    complete = []
+    close_calls = []
+    error = Cancelled("actual Writer commit boundary")
+
+    def make_runtime(geometry, source):
+        h, w = geometry.padded
+        oh, ow = geometry.size
+        def make_writer(fps, audio, cancel):
+            writer = vio.Writer(path, ow, oh, fps, "h264", "cpu", audio, check_cancel=cancel)
+            writers.append(writer)
+            original_array = writer._transfer.array
+
+            def capture(slot):
+                frames = original_array(slot)
+                captured.extend(frame.copy() for frame in frames)
+                return frames
+
+            writer._transfer.array = capture
+            return writer
+
+        def prepare(frames, valid, length):
+            # Preserve source RGB8 as a padded channel-first test tensor.
+            data = np.concatenate((frames, np.repeat(frames[-1:], length - valid, axis=0)))
+            return np.pad(data.transpose(3, 0, 1, 2)[None, ...],
+                          ((0, 0), (0, 0), (0, 0), (0, h - oh), (0, w - ow)))
+
+        class Stream:
+            steps = 0
+            def step(self, lq):
+                self.steps += 1
+                return np.zeros((1, 2, 6 if self.steps == 1 else 2, h // 16, w // 16),
+                                dtype=np.float32)
+
+        class Decoder:
+            steps = 0
+            def step(self, latent, lq):
+                cadence = (1, 4, 4, 4, 4, 4) if self.steps == 0 else (4, 4)
+                self.steps += 1
+                offset = 0
+                for n in cadence:
+                    yield lq[:, :, offset:offset + n]
+                    offset += n
+
+        def finish_flash(raw, take, refs, color):
+            pixels = raw[0, :, :take, :oh, :ow].transpose(1, 2, 3, 0).copy()
+            np.testing.assert_array_equal(pixels, refs)
+            return pixels
+
+        def decode_vae(latents):
+            n = 4 * sum(a.shape[2] for a in latents) - 3
+            return np.zeros((1, n, h, w, 3), dtype=np.float32)
+
+        def finish_vae(raw, start, take, refs, color):
+            assert len(refs) == take
+            return refs.copy()
+
+        return Runtime(2, np.dtype("uint8"), nullcontext, make_writer,
+                       lambda: (Stream(), Decoder() if decoder == "flashdecoder" else None),
+                       prepare, lambda: None, lambda x: x.copy(), decode_vae,
+                       finish_flash, finish_vae)
+
+    if fail_commit is not None:
+        original_setattr = vio.Writer.__setattr__
+
+        def interrupt(self, name, value):
+            if name == "state" and value == "FINISHED" and self in writers:
+                assert self.committed_output is None
+                if fail_commit == "after":
+                    original_setattr(self, name, value)
+                    assert self.committed_output is not None
+                raise error
+            original_setattr(self, name, value)
+
+        monkeypatch.setattr(vio.Writer, "__setattr__", interrupt)
+
+    def progress(known, total):
+        return SimpleNamespace(block=lambda *args: None,
+                               close=lambda: close_calls.append(True),
+                               complete=lambda stats: complete.append(stats))
+
+    def wrap(output):
+        assert close_calls == [True]
+        assert writers[0].committed_output is not None
+        return output
+
+    def run():
+        return run_upscale(prepared, scale=1, decoder=decoder, color_fix=color,
+                           make_runtime=make_runtime, make_progress=progress, wrap_output=wrap)
+    return run, path, writers, captured, complete, error
+
+
+@pytest.mark.parametrize("decoder", ["flashdecoder", "vae"])
+def test_success_pipeline_real_writer_generated_file(tmp_path, make_video, decoder):
+    from recavsr.input_source import prepare_file_input
+
+    video, expected = make_video(40, start=Fraction(3, 25), duration=Fraction(30, 25),
+                                 metadata_count=1, unique_ids=True)
+    prepared = prepare_file_input(video)
+    run, path, writers, captured, complete, _ = _pipeline_real_writer(
+        tmp_path, prepared, decoder=decoder)
+    assert run() == str(path)
+    assert len(writers) == 1 and len(complete) == 1
+    assert complete[0].frames == complete[0].encoded == 30
+    assert writers[0].committed_output.identity == (path.stat().st_dev, path.stat().st_ino)
+    assert video.count_calls == 0
+    np.testing.assert_array_equal(np.stack(captured), expected[3:33])
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        frames = list(container.decode(stream))
+        assert len(frames) == 30 and stream.average_rate == 25
+        assert [f.pts * f.time_base for f in frames] == [Fraction(i, 25) for i in range(30)]
+    assert writers[0] not in vio._ACTIVE
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_finalize_pipeline_real_writer_commit_boundary(tmp_path, monkeypatch, phase):
+    from recavsr.input_source import prepare_array_input
+
+    prepared = prepare_array_input(SimpleNamespace(frames=batch(1), fps=Fraction(25), audio=None))
+    run, path, writers, _, complete, error = _pipeline_real_writer(
+        tmp_path, prepared, fail_commit=phase, monkeypatch=monkeypatch)
+    with pytest.raises(Cancelled) as caught:
+        run()
+    assert caught.value is error
+    writer = writers[0]
+    assert writer.state == ("FINISHED" if phase == "after" else "ABORTED")
+    assert (writer.committed_output is not None) == (phase == "after")
+    assert not path.exists() and not complete
+    assert writer not in vio._ACTIVE and not vio._QUARANTINED
+    assert not writer.thread.is_alive()
