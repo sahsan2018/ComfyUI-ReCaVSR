@@ -58,5 +58,14 @@ def test_mutation_probe(tmp_path, case, before, after, selector):
              str(tmp_path / mode), mode], cwd=root, capture_output=True, text=True, timeout=30)
         output = result.stdout + "\n" + result.stderr
         assert result.returncode == expected, output
-        assert summary in output and "error" not in output.lower().split("short test summary info")[-1].split("==")[-1], output
+        assert summary in output, output
+        if mode == "mutated":
+            assert "FAILED tests/unit/test_pipeline.py::" + selector in output, output
+            expected_failure = {
+                "body-cadence": "DID NOT RAISE",
+                "vae-channels": "DID NOT RAISE",
+                "retain-lq": "AssertionError: ['lq']",
+                "follow-link": "assert [True] == [False]",
+            }[case]
+            assert expected_failure in output, output
         print(f"{case} {mode}: {summary}")
