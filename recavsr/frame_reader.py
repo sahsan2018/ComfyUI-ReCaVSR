@@ -240,12 +240,13 @@ class SequentialFrameReader:
             raise RuntimeError("ReCaVSR: cannot read a closed video reader.")
         if self.failed:
             raise RuntimeError("ReCaVSR: cannot resume a failed video reader.")
-        if self.eof:
-            return None
-
         frames = []
         reached_eof = False
         try:
+            if self.eof:
+                # A cached terminal result is still a cancellable read.
+                _checkpoint(self._check_cancel)
+                return None
             while len(frames) < limit:
                 _checkpoint(self._check_cancel)
                 # Only exhaustion of the decoder itself is normal EOF.

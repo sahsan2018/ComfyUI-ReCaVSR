@@ -188,3 +188,45 @@ def test_replay_and_digest_do_not_retain_arrays(count):
         del frames
     replay.finish()
     assert replay.verified and reader.high_water == 4
+
+
+
+@pytest.mark.parametrize("count", [4, 5])
+def test_array_replay_cached_eof_cancellation(count):
+    class Cancelled(BaseException):
+        pass
+
+    primary = Cancelled("array replay terminal")
+    armed = False
+
+    def cancel():
+        if armed:
+            raise primary
+
+    frames = pixels(0, count)
+    with ArrayFrameCursor(frames, cancel) as cursor:
+        replay = ReplayVerifier(cursor, count, frames.shape[1:])
+        for start in range(0, count, 4):
+            take = min(4, count - start)
+            np.testing.assert_array_equal(replay.read_exact(take), frames[start:start + take])
+        assert cursor.eof and not replay.verified
+        armed = True
+        with pytest.raises(Cancelled) as caught:
+            replay.finish()
+        assert caught.value is primary
+        assert replay.failed and not replay.verified and replay.count == count
+        assert cursor.failed and not cursor.eof and cursor.decoded_count == count
+        with pytest.raises(RuntimeError, match="failed reference"):
+            replay.finish()
+
+
+def test_digest_free_geometry_rejected_before_reference_return():
+    # A digest must not mask a missing early geometry check.
+    frames = pixels(0, 4)[:, :1]
+    with ArrayFrameCursor(frames) as cursor:
+        replay = ReplayVerifier(cursor, 4, (2, 3, 3))
+        with pytest.raises(ValueError, match="reference replay geometry mismatch"):
+            replay.read_exact(4)
+        assert replay.count == 0 and replay.failed and not replay.verified
+        with pytest.raises(RuntimeError, match="failed reference"):
+            replay.finish()

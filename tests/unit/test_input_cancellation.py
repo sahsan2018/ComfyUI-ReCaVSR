@@ -159,3 +159,92 @@ def test_audio_no_stream_still_closes(monkeypatch):
     container.streams.audio = []
     assert read_file_audio(resolved(monkeypatch, container)) is None
     assert container.fetched == 0 and container.close_calls == 1
+
+
+
+@pytest.mark.parametrize("boundary,count", [("short", 5), ("exact", 5), ("trim", 3), ("empty", 0)])
+def test_file_cached_eof_remains_cancellable(monkeypatch, boundary, count):
+    container = Container()
+    primary = Cancelled("cached file EOF")
+    armed = False
+    advances = 0
+    original_decode = container.decode
+
+    class CountingIterator:
+        def __init__(self, stream):
+            self.frames = iter(original_decode(stream))
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            nonlocal advances
+            advances += 1
+            return next(self.frames)
+
+    container.decode = CountingIterator
+
+    def cancel():
+        if armed:
+            raise primary
+
+    spec = resolved(monkeypatch, container, start=Fraction(5, 25) if boundary == "empty" else 0)
+    if boundary == "trim":
+        spec = ResolvedVideoInput(spec.video, spec.start, Fraction(3, 25), spec.fps)
+    with SequentialFrameReader(spec, cancel) as reader:
+        if boundary == "empty":
+            assert reader.read(8) is None
+        elif boundary == "exact":
+            assert len(reader.read(5)) == 5 and not reader.eof
+            assert reader.read(1) is None
+        else:
+            assert len(reader.read(8)) == count
+        assert reader.eof and reader.decoded_count == count
+        before = advances
+        assert reader.read(1) is None
+        assert advances == before
+        armed = True
+        with pytest.raises(Cancelled) as caught:
+            reader.read(1)
+        assert caught.value is primary
+        assert reader.failed and not reader.eof and reader.decoded_count == count
+        assert advances == before
+        with pytest.raises(RuntimeError, match="failed video reader"):
+            reader.read(1)
+    assert container.close_calls == 1 and reader.close_succeeded
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_file_replay_terminal_cancellation(monkeypatch, cached):
+    from recavsr.replay import RGB8Digest, ReplayVerifier
+
+    container = Container()
+    primary = Cancelled("file replay terminal")
+    armed = False
+
+    def cancel():
+        if armed:
+            raise primary
+
+    # Independently construct the exact source bytes returned by Container.
+    expected = np.stack([np.full((2, 3, 3), i, dtype=np.uint8) for i in range(1, 6)])
+    digest = RGB8Digest()
+    digest.update(expected)
+    with SequentialFrameReader(resolved(monkeypatch, container), cancel) as reader:
+        replay = ReplayVerifier(reader, 5, expected.shape[1:], digest.snapshot())
+        np.testing.assert_array_equal(replay.read_exact(4), expected[:4])
+        np.testing.assert_array_equal(replay.read_exact(1), expected[4:])
+        if cached:
+            assert reader.read(1) is None and reader.eof
+        else:
+            assert not reader.eof
+        armed = True
+        with pytest.raises(Cancelled) as caught:
+            replay.finish()
+        assert caught.value is primary
+        assert replay.failed and not replay.verified and replay.count == 5
+        assert reader.failed and not reader.eof and reader.decoded_count == 5
+        assert container.fetched == 5 and container.converted == 5
+        with pytest.raises(RuntimeError, match="failed reference"):
+            replay.finish()
+    assert container.close_calls == 1 and reader.close_succeeded

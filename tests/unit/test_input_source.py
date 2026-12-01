@@ -177,3 +177,125 @@ def test_prepared_file_constructor_failure_blocks_new_cursor(monkeypatch):
     with pytest.raises(RuntimeError, match="not successfully closed"):
         prepared.open_reference_reader()
     assert attempts == ["source"]
+
+
+
+@pytest.mark.parametrize("count", [0, 4, 5])
+def test_array_cached_eof_remains_cancellable(count):
+    primary = Cancelled("cached array EOF")
+    armed = False
+    checks = 0
+
+    def cancel():
+        nonlocal checks
+        checks += 1
+        if armed:
+            raise primary
+
+    with ArrayFrameCursor(frames(count), cancel) as cursor:
+        while not cursor.eof:
+            cursor.read(4)
+        assert cursor.decoded_count == count
+        before = checks
+        assert cursor.read(1) is None
+        assert checks == before + 1
+        armed = True
+        with pytest.raises(Cancelled) as caught:
+            cursor.read(1)
+        assert caught.value is primary
+        assert cursor.failed and not cursor.eof
+        assert cursor.decoded_count == count
+        with pytest.raises(RuntimeError, match="failed array"):
+            cursor.read(1)
+
+
+@pytest.mark.parametrize("catch_nested", [False, True])
+@pytest.mark.parametrize("after_close", [False, True])
+def test_file_acquisition_reserved_before_callback(monkeypatch, catch_nested, after_close):
+    monkeypatch.setattr(input_source, "read_file_audio", lambda *args: None)
+    opened = []
+    active = []
+    rejected = []
+
+    class Container:
+        streams = SimpleNamespace(video=[SimpleNamespace(time_base=Fraction(1, 25))])
+
+        def decode(self, stream):
+            return iter(())
+
+        def close(self):
+            assert active == [self]
+            active.pop()
+
+    def open_container(source):
+        assert not active, "second live native cursor"
+        container = Container()
+        opened.append(container)
+        active.append(container)
+        return container
+
+    monkeypatch.setattr(frame_reader.av, "open", open_container)
+    armed = False
+
+    def cancel():
+        nonlocal armed
+        if armed:
+            armed = False
+            try:
+                nested = prepared.open_reference_reader()
+            except RuntimeError as error:
+                assert "not successfully closed" in str(error)
+                rejected.append(error)
+                if not catch_nested:
+                    raise
+            else:
+                nested.close()
+                pytest.fail("nested file cursor was admitted")
+
+    prepared = prepare_file_input(fake_video(), cancel)
+    if after_close:
+        with prepared.open_reader() as first:
+            assert first.read(1) is None
+        assert first.close_succeeded and not active
+
+    before = len(opened)
+    armed = True
+    if catch_nested:
+        with prepared.open_reader() as outer:
+            assert len(opened) == before + 1 and len(active) == 1
+            assert len(rejected) == 1
+            with pytest.raises(RuntimeError, match="not successfully closed"):
+                prepared.open_reference_reader()
+            assert len(opened) == before + 1
+        assert outer.close_succeeded and not active
+        with prepared.open_reference_reader() as replay:
+            assert replay.read(1) is None
+        assert len(opened) == before + 2 and not active
+    else:
+        with pytest.raises(RuntimeError, match="not successfully closed") as caught:
+            prepared.open_reader()
+        assert len(rejected) == 1 and caught.value is rejected[0]
+        assert len(opened) == before and not active
+        with pytest.raises(RuntimeError, match="not successfully closed"):
+            prepared.open_reference_reader()
+        assert len(opened) == before
+
+
+def test_file_cancellation_before_constructor_fails_closed(monkeypatch):
+    monkeypatch.setattr(input_source, "read_file_audio", lambda *args: None)
+    monkeypatch.setattr(frame_reader.av, "open", lambda *args: pytest.fail("native open"))
+    primary = Cancelled("before constructor")
+    armed = False
+
+    def cancel():
+        if armed:
+            raise primary
+
+    prepared = prepare_file_input(fake_video(), cancel)
+    armed = True
+    with pytest.raises(Cancelled) as caught:
+        prepared.open_reader()
+    assert caught.value is primary
+    armed = False
+    with pytest.raises(RuntimeError, match="not successfully closed"):
+        prepared.open_reference_reader()

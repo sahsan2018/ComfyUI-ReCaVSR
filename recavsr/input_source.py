@@ -48,10 +48,10 @@ class ArrayFrameCursor:
             raise RuntimeError("ReCaVSR: cannot read a closed array cursor.")
         if self.failed:
             raise RuntimeError("ReCaVSR: cannot resume a failed array cursor.")
-        if self.eof:
-            return None
         try:
             _checkpoint(self._check_cancel)
+            if self.eof:
+                return None
             stop = min(self.decoded_count + limit, len(self._frames))
             result = self._frames[self.decoded_count:stop]
             _checkpoint(self._check_cancel)
@@ -107,8 +107,11 @@ def prepare_file_input(video, check_cancel=None):
         nonlocal previous, acquisition_failed
         if acquisition_failed or (previous is not None and not previous.close_succeeded):
             raise RuntimeError("ReCaVSR: prior video cursor not successfully closed.")
-        _checkpoint(check_cancel)
+        # Reserve before invoking callback code: same-thread re-entry must
+        # not open a second cursor. A raised callback/constructor leaves
+        # this invocation failed closed, just like uncertain native close.
         acquisition_failed = True
+        _checkpoint(check_cancel)
         previous = SequentialFrameReader(resolved, check_cancel)
         acquisition_failed = False
         return previous

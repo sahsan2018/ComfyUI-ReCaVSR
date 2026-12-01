@@ -261,3 +261,28 @@ def test_real_replay_detects_same_count_changed_source(make_video, mutation):
                 replay.finish()
             assert replay.failed and not replay.verified
         assert not source.closed
+
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+@pytest.mark.parametrize("start,duration,first,stop", [
+    (Fraction(4, 7), Fraction(4, 7), 27428, 54856),
+    (Fraction(3, 96000), Fraction(1, 96000), 1, 1),
+], ids=["rounding-carry", "positive-half-sample"])
+def test_audio_separate_truncation_literal_indices(tmp_path, channels, start, duration, first, stop):
+    path = tmp_path / "rounding.mkv"
+    _, pcm = make_av_fixture(path, channels)
+    # Exercise the legacy audio property alone: a positive sub-sample trim
+    # can have no video frames and would be rejected by FileFrames.__init__.
+    legacy = FileFrames.__new__(FileFrames)
+    legacy.video = Video(str(path), start, duration)
+    expected, expected_rate = legacy.audio
+    video = Video(str(path), start, duration)
+    actual, rate = read_file_audio(ResolvedVideoInput.resolve(video))
+    reference = pcm[:, first:stop].astype(np.float32) / 32768
+    assert rate == expected_rate == 48000
+    assert actual.dtype == np.float32 and actual.shape == (channels, stop - first)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(actual, reference)
+    assert video.trim_calls == video.rate_calls == video.source_calls == 1
+    path.unlink()
