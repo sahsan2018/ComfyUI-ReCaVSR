@@ -247,6 +247,8 @@ class Harness:
             cadence.append(4)
         if self.bad == "cadence":
             cadence = [4, 1, 4, 4, 4, 4]
+        if self.bad == "body_cadence" and len(self.blocks) > 1:
+            cadence = [3, 5]
         h, w = self.geometry.padded
         offset = 0
         try:
@@ -284,6 +286,8 @@ class Harness:
             return result[:, :, :-1]
         if self.bad == "vae_batch":
             return np.repeat(result, 2, axis=0)
+        if self.bad == "vae_channels":
+            return result[..., :2]
         return result
 
     def finish(self, ids, references, color):
@@ -674,3 +678,129 @@ def test_decoder_iterator_closed_if_postprocessing_fails(tmp_path):
     assert caught.value is h.primary
     assert h.events.count("decode.close") == 1 and h.drained == 0
     assert h.events.index("decode.close") < h.events.index("abort")
+
+
+
+def test_body_cadence_rejected_despite_correct_aggregate(tmp_path):
+    h = Harness(tmp_path / "out.mp4", 22, color="adain")
+    h.bad = "body_cadence"
+    with pytest.raises(ValueError, match="FlashDecoder chunk shape"):
+        h.run()
+    assert h.writer.ids == list(range(21))
+    assert h.drained == 1 and h.writer.abort_calls == 1
+    assert not h.path.exists() and "finish.before" not in h.events
+
+
+@pytest.mark.parametrize("color", ["none", "adain"])
+def test_vae_channel_count_rejected_before_postprocessing(tmp_path, color):
+    h = Harness(tmp_path / "out.mp4", 22, decoder="vae", color=color)
+    h.bad = "vae_channels"
+    with pytest.raises(ValueError, match="VAE output shape"):
+        h.run()
+    assert not h.writer.ids and len(h.cursors) == 1
+    assert "postprocess" not in h.events and "finish.before" not in h.events
+    assert h.writer.abort_calls == 1 and not h.path.exists()
+
+
+@pytest.mark.parametrize("count", [29, 30, 37])
+def test_flash_per_block_temporaries_released_before_next_read(tmp_path, count):
+    h = Harness(tmp_path / "out.mp4", count, color="wavelet")
+    refs = {}
+    checks = []
+
+    def track(kind, value):
+        refs[kind] = weakref.ref(value)
+        return value
+
+    original_prepare, original_transform = h.prepare, h.transform
+    original_decode, original_finish = h.decode, h.finish_flash
+
+    def prepare(*args):
+        return track("lq", original_prepare(*args))
+
+    def transform(*args):
+        return track("latent", original_transform(*args))
+
+    def decode(*args):
+        # Track the actual generator returned to the pipeline and every raw
+        # chunk. The wrapper holds the inner iterator only during decoding.
+        def chunks():
+            yield from (track("raw", raw) for raw in original_decode(*args))
+        return track("generator", chunks())
+
+    def finish(raw, take, references, color):
+        track("reference", references)
+        return track("rgb8", original_finish(raw, take, references, color))
+
+    def open_reader():
+        cursor = h.open()
+        read = cursor.read
+        def checked_read(limit):
+            if refs:
+                assert set(refs) == {"lq", "latent", "generator", "raw", "reference", "rgb8"}
+                assert all(ref() is None for ref in refs.values()), [
+                    kind for kind, ref in refs.items() if ref() is not None]
+                checks.append(cursor.decoded_count)
+                refs.clear()
+            return read(limit)
+        cursor.read = checked_read
+        return cursor
+
+    h.prepare, h.transform, h.decode, h.finish_flash = prepare, transform, decode, finish
+    h.prepared = replace(h.prepared, open_reader=open_reader)
+    h.run()
+    assert h.writer.ids == list(range(count))
+    assert checks == ([21, 29] if count in (29, 30) else [21, 29, 37])
+    # Short final blocks do not require another native read; still release
+    # their temporaries by successful return.
+    assert all(ref() is None for ref in refs.values())
+
+
+@pytest.mark.parametrize("real_link", [False, True], ids=["simulated", "native"])
+def test_rollback_does_not_follow_link_to_committed_inode(tmp_path, monkeypatch, real_link):
+    import os
+
+    h = Harness(tmp_path / "out.mp4", 22)
+    original = tmp_path / "original.mp4"
+    calls = []
+    real_stat = os.stat
+
+    def wrap(path):
+        h.path.rename(original)
+        if real_link:
+            h.path.symlink_to(original)
+        else:
+            h.path.write_bytes(b"simulated link")
+        raise h.primary
+
+    if real_link:
+        # Permission probe before invoking the pipeline so a skip cannot
+        # conceal a cleanup failure.
+        probe = tmp_path / "link-probe"
+        try:
+            probe.symlink_to(original)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlink creation not permitted")
+        probe.unlink()
+
+    def stat(path, *args, **kwargs):
+        if os.fspath(path) == str(h.path) and original.exists():
+            follow = kwargs.get("follow_symlinks", True)
+            calls.append(follow)
+            if not real_link:
+                return real_stat(original if follow else h.path)
+        return real_stat(path, *args, **kwargs)
+
+    h.wrap = wrap
+    with monkeypatch.context() as mp:
+        mp.setattr(pipeline.os, "stat", stat)
+        with pytest.raises(Cancelled) as caught:
+            h.run()
+    assert caught.value is h.primary
+    assert calls == [False]
+    assert original.exists() and h.path.exists()
+    if real_link:
+        assert h.path.is_symlink()
+    else:
+        assert h.path.read_bytes() == b"simulated link"
+    assert not h.writer.abort_calls
