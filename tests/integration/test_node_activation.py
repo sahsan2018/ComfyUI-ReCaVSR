@@ -394,11 +394,7 @@ class Activation:
             prepare_block=self.prepare, adain_color_fix=lambda decoded, reference: decoded,
             upscale_frames=lambda frames, size: Tensor(
                 self.resized(frames, size).transpose(0, 3, 1, 2).astype(np.float32) / 127.5 - 1),
-            wavelet_color_fix=lambda rgb, frames: (rgb.float().clamp(-1, 1) + 1) * 0.5,
-            # Keep import compatibility while the old path is retired.
-            block_schedule=lambda *args: pytest.fail("legacy schedule requested"),
-            padded_size=lambda *args: pytest.fail("legacy sizing called"),
-            scaled_size=lambda *args: pytest.fail("legacy sizing called"))
+            wavelet_color_fix=lambda rgb, frames: (rgb.float().clamp(-1, 1) + 1) * 0.5)
         spec = importlib.util.spec_from_file_location(prefix + ".nodes", root / "nodes.py")
         nodes = importlib.util.module_from_spec(spec)
         mp.setitem(sys.modules, spec.name, nodes)

@@ -8,7 +8,7 @@ import pytest
 
 from recavsr import frame_reader
 from recavsr.blocks import iter_decoded_blocks
-from recavsr.frame_reader import FileFrames, ResolvedVideoInput, read_file_audio
+from recavsr.frame_reader import ResolvedVideoInput, read_file_audio
 from recavsr.input_source import prepare_file_input
 from recavsr.replay import RGB8Digest, ReplayVerifier
 
@@ -81,23 +81,17 @@ class Video:
     (Fraction(1, 7), Fraction(2, 7)),
     (Fraction(3, 25), Fraction(0)),
 ])
-def test_resolved_audio_matches_legacy_and_expected_samples(tmp_path, channels, start, duration):
+def test_resolved_audio_matches_expected_samples(tmp_path, channels, start, duration):
     path = tmp_path / "audio.mkv"
     _, pcm = make_av_fixture(path, channels)
-    legacy = FileFrames(Video(str(path), start, duration))
-    try:
-        expected, expected_rate = legacy.audio
-    finally:
-        legacy.close()
     video = Video(str(path), start, duration)
     resolved = ResolvedVideoInput.resolve(video)
     actual, rate = read_file_audio(resolved)
-    assert rate == expected_rate == 48000
+    assert rate == 48000
     first = int(start * rate)
     stop = first + int(duration * rate) if duration else pcm.shape[1]
     reference = pcm[:, first:stop].astype(np.float32) / 32768
     assert actual.dtype == np.float32
-    np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(actual, reference)
     assert video.trim_calls == video.rate_calls == video.source_calls == 1
     path.unlink()
@@ -272,17 +266,13 @@ def test_real_replay_detects_same_count_changed_source(make_video, mutation):
 def test_audio_separate_truncation_literal_indices(tmp_path, channels, start, duration, first, stop):
     path = tmp_path / "rounding.mkv"
     _, pcm = make_av_fixture(path, channels)
-    # Exercise the legacy audio property alone: a positive sub-sample trim
-    # can have no video frames and would be rejected by FileFrames.__init__.
-    legacy = FileFrames.__new__(FileFrames)
-    legacy.video = Video(str(path), start, duration)
-    expected, expected_rate = legacy.audio
+    # Independent literal PCM slices preserve separate start/duration rounding.
+    # The positive sub-sample case intentionally exercises audio alone.
     video = Video(str(path), start, duration)
     actual, rate = read_file_audio(ResolvedVideoInput.resolve(video))
     reference = pcm[:, first:stop].astype(np.float32) / 32768
-    assert rate == expected_rate == 48000
+    assert rate == 48000
     assert actual.dtype == np.float32 and actual.shape == (channels, stop - first)
-    np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(actual, reference)
     assert video.trim_calls == video.rate_calls == video.source_calls == 1
     path.unlink()

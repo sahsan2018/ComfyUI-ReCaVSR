@@ -10,7 +10,7 @@ import pytest
 
 @dataclass
 class VideoInput:
-    """Minimal stand-in for the file-backed ComfyUI VIDEO protocol used by FileFrames."""
+    """Minimal stand-in for the file-backed ComfyUI VIDEO protocol used by the sequential reader."""
 
     path: Path
     start: Fraction = Fraction(0)

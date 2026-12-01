@@ -12,7 +12,6 @@ from fractions import Fraction
 import av
 import numpy as np
 
-from .frame_reader import FileFrames, count_decoded_frames
 from .writer_transfer import TorchTransfers
 
 # name: (PyAV codec, options), in fallback order; the NVENC ones run on the GPU's video encoder, beside the CUDA cores
@@ -50,9 +49,6 @@ class ArrayFrames:
 
         self.frames = images.clamp(0, 1).mul(255).round().to(torch.uint8).numpy()
         self.total, self.fps, self.audio = len(self.frames), Fraction(fps).limit_denominator(1001), None
-
-    def get(self, start, stop):
-        return self.frames[start:stop]
 
 
 

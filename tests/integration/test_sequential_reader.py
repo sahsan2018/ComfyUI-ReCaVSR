@@ -189,3 +189,13 @@ def test_early_close_leaves_borrowed_buffer_reusable(make_video):
             np.testing.assert_array_equal(collect(replay), expected)
             assert replay.eof and replay.decoded_count == 40
         assert not buffer.closed
+
+
+def test_out_of_range_trim_is_rejected(make_video):
+    video, _ = make_video(4, start=Fraction(10, 25), duration=Fraction(2, 25))
+    # Native seek may reject an out-of-range request, or the cursor may
+    # discover no accepted frames. Neither may publish an inference block.
+    with pytest.raises((ValueError, av.FFmpegError)):
+        with SequentialFrameReader(ResolvedVideoInput.resolve(video)) as reader:
+            next(iter_decoded_blocks(reader.read))
+    video.path.unlink()
