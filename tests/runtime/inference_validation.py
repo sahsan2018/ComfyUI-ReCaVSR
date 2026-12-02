@@ -201,13 +201,13 @@ def run_child(command, *, env, cwd, timeout, log_path, report_path):
 
 def initialize_runtime(config, directory):
     """Mirror required launcher-only pre-Torch setup; import main for AIMDO."""
-    comfy = Path(config["comfyui"])
+    comfy_root = Path(config["comfyui"])
     base = Path(directory) / "base"
     for name in ("input", "output", "user", "temp", "custom_nodes", "previews"):
         (base / name).mkdir(parents=True)
     require("torch" not in sys.modules, "Torch imported before allocator setup")
-    sys.path.insert(0, str(comfy))
-    sys.argv = [str(comfy / "main.py"), "--base-directory", str(base),
+    sys.path.insert(0, str(comfy_root))
+    sys.argv = [str(comfy_root / "main.py"), "--base-directory", str(base),
                 "--models-directory", config["models"], "--disable-all-custom-nodes",
                 "--offline", "--disable-assets", "--disable-auto-launch",
                 "--cache-none", "--use-ck-attention", "--cuda-device", "0", "--cuda-malloc"]
@@ -225,9 +225,9 @@ def initialize_runtime(config, directory):
     import comfy.model_patcher as patcher
     from comfy.ldm.modules import attention
 
-    require(Path(main.__file__).resolve() == comfy / "main.py", "wrong ComfyUI main")
-    require(Path(cuda_malloc.__file__).resolve() == comfy / "cuda_malloc.py", "wrong allocator module")
-    require(Path(folder_paths.__file__).resolve() == comfy / "folder_paths.py", "wrong folder_paths")
+    require(Path(main.__file__).resolve() == comfy_root / "main.py", "wrong ComfyUI main")
+    require(Path(cuda_malloc.__file__).resolve() == comfy_root / "cuda_malloc.py", "wrong allocator module")
+    require(Path(folder_paths.__file__).resolve() == comfy_root / "folder_paths.py", "wrong folder_paths")
     require(torch.cuda.is_available() and torch.cuda.device_count() == 1, "expected one visible CUDA device")
     device = management.get_torch_device()
     require(device.type == "cuda" and device.index == 0, "wrong ComfyUI device")

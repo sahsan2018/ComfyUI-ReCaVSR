@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -16,7 +16,10 @@ spec.loader.exec_module(iv)
 
 
 @pytest.fixture
-def manifest(tmp_path):
+def manifest(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    monkeypatch.setattr(iv, "ROOT", checkout)
     comfy, models = tmp_path / "comfy", tmp_path / "models"
     comfy.mkdir()
     (comfy / "main.py").touch()
@@ -59,9 +62,10 @@ def test_invalid_manifest(manifest, key, value):
         iv.load_manifest(path)
 
 
-def test_scratch_cannot_overlap_installation(manifest):
+@pytest.mark.parametrize("protected", ["comfyui", "checkout"])
+def test_scratch_cannot_overlap_protected_root(manifest, protected):
     path, config = manifest
-    config["scratch"] = config["comfyui"]
+    config["scratch"] = str(iv.ROOT) if protected == "checkout" else config[protected]
     path.write_text(json.dumps(config), encoding="utf-8")
     with pytest.raises(RuntimeError, match="scratch"):
         iv.load_manifest(path)
@@ -134,3 +138,90 @@ def test_timeout_is_not_success(tmp_path):
                           env=os.environ.copy(), cwd=tmp_path, timeout=0.1,
                           log_path=tmp_path / "log.txt", report_path=tmp_path / "report.json")
     assert result["status"] == "timeout"
+
+
+@pytest.fixture
+def controlled_runtime(manifest, tmp_path, monkeypatch):
+    """Real package imports, controlled native APIs; no Torch/CUDA initialization."""
+    _, config = manifest
+    root = Path(config["comfyui"])
+    directory = tmp_path / "child"
+    base = directory / "base"
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "argv", list(sys.argv))
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+
+    def module(name, *, package=False, **attrs):
+        result = ModuleType(name)
+        if package:
+            result.__path__ = []
+        result.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, result)
+        parent, _, child = name.rpartition(".")
+        if parent:
+            setattr(sys.modules[parent], child, result)
+        return result
+
+    events = []
+    module("comfy", package=True)
+    module("comfy.options", enable_args_parsing=lambda: events.append("args"))
+    module("cuda_malloc", __file__=str(root / "cuda_malloc.py"))
+    main = module("main", __file__=str(root / "main.py"))
+    module("av", __version__="stub")
+    module("numpy", __version__="stub")
+    module("folder_paths", __file__=str(root / "folder_paths.py"),
+           models_dir=config["models"], get_temp_directory=lambda: str(base / "temp"),
+           get_output_directory=lambda: str(base / "output"),
+           get_user_directory=lambda: str(base / "user"),
+           get_folder_paths=lambda name: [str(base / name)])
+    device = SimpleNamespace(type="cuda", index=0)
+    module("comfy.memory_management", aimdo_enabled=True)
+    module("comfy.model_management", get_torch_device=lambda: device)
+    dynamic = type("ModelPatcherDynamic", (), {})
+    module("comfy.model_patcher", CoreModelPatcher=dynamic, ModelPatcherDynamic=dynamic)
+    module("comfy.ldm", package=True)
+    module("comfy.ldm.modules", package=True)
+
+    def attention_comfy_kitchen_int8():
+        pass
+
+    module("comfy.ldm.modules.attention", optimized_attention=attention_comfy_kitchen_int8,
+           attention_comfy_kitchen_int8=attention_comfy_kitchen_int8)
+
+    def import_main(name):
+        assert name == "main"
+        assert events == ["args"] and "torch" not in sys.modules
+        assert sys.argv[0] == str(root / "main.py")
+        cuda = SimpleNamespace(is_available=lambda: True, device_count=lambda: 1,
+                               get_device_properties=lambda _: SimpleNamespace(
+                                   name="synthetic GPU", uuid=config["gpu_uuid"]),
+                               memory=SimpleNamespace(get_allocator_backend=lambda: "cudaMallocAsync"))
+        module("torch", __version__="stub", version=SimpleNamespace(cuda="stub"), cuda=cuda)
+        return main
+
+    monkeypatch.setattr(iv, "importlib", SimpleNamespace(import_module=import_main))
+    return config, directory
+
+
+def test_initialize_runtime(controlled_runtime):
+    config, directory = controlled_runtime
+    torch, av, np, folders, info = iv.initialize_runtime(config, directory)
+    assert (torch, av, np, folders) == tuple(sys.modules[name] for name in
+                                           ("torch", "av", "numpy", "folder_paths"))
+    assert info["comfyui_main"] == str(Path(config["comfyui"]) / "main.py")
+    assert info["gpu_uuid"] == config["gpu_uuid"]
+    assert info["allocator"] == "cudaMallocAsync"
+    assert info["aimdo_enabled"] and info["patcher"] == "ModelPatcherDynamic"
+    assert info["attention"] == "attention_comfy_kitchen_int8"
+
+
+@pytest.mark.parametrize("name,message", [
+    ("main", "wrong ComfyUI main"),
+    ("cuda_malloc", "wrong allocator module"),
+    ("folder_paths", "wrong folder_paths"),
+])
+def test_initialize_runtime_rejects_wrong_source(controlled_runtime, name, message):
+    config, directory = controlled_runtime
+    sys.modules[name].__file__ = str(directory / (name + ".py"))
+    with pytest.raises(RuntimeError, match=message):
+        iv.initialize_runtime(config, directory)
