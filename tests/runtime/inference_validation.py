@@ -1,0 +1,455 @@
+"""Stage 1D.1 native inference preflight and synthetic smoke (local only).
+
+The controller imports only the standard library. A fresh embedded Python
+process per pinned revision initializes actual ComfyUI, not a mock runtime.
+Do not publish local manifests, reports, logs, model hashes or private media.
+"""
+import argparse
+import hashlib
+import importlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import zipfile
+from fractions import Fraction
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNNER = Path(__file__).resolve()
+REVISIONS = {
+    "baseline": "a9c5b9bfe3c1e46f4158b8d0ac210ac4a888b97f",
+    "candidate": "5648b5aee301124b112f21a6f34ea44ce57cd84e",
+}
+MODEL_FILES = (
+    "recavsr/transformer_int8_convrot.safetensors",
+    "recavsr/flashdecoder.safetensors",
+    "recavsr/prompt.safetensors",
+)
+PACKAGE = "_recavsr_validation_snapshot"
+ARCHIVE_PATHS = ("__init__.py", "nodes.py", "recavsr", "pyproject.toml", "LICENSE")
+WIDTH, HEIGHT, FPS, SCALE = 320, 240, 30, 4
+SHA256 = re.compile(r"[0-9a-f]{64}")
+SHA1 = re.compile(r"[0-9a-f]{40}")
+GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def sha_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for data in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def write_json(path, value):
+    path = Path(path)
+    pending = path.with_suffix(path.suffix + ".tmp")
+    pending.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(pending, path)
+
+
+def git(root, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(root), *args], text=True, stderr=subprocess.PIPE
+    ).strip()
+
+
+def absolute_path(value, name):
+    require(isinstance(value, str) and Path(value).is_absolute(), name + " must be an absolute path")
+    return Path(value).resolve()
+
+
+def load_manifest(path):
+    """Validate local-only configuration without importing native packages."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    keys = {"comfyui", "python", "models", "scratch", "comfyui_revision",
+            "gpu_uuid", "model_hashes", "timeout_seconds"}
+    require(isinstance(raw, dict) and set(raw) == keys, "unexpected or missing manifest keys")
+    for name in ("comfyui", "python", "models", "scratch"):
+        raw[name] = str(absolute_path(raw[name], name))
+    for name in ("comfyui", "models"):
+        require(Path(raw[name]).is_dir(), name + " directory missing")
+    require(Path(raw["python"]).is_file(), "embedded interpreter missing")
+    require((Path(raw["comfyui"]) / "main.py").is_file(), "ComfyUI main.py missing")
+    require(isinstance(raw["comfyui_revision"], str) and SHA1.fullmatch(raw["comfyui_revision"]),
+            "expected exact ComfyUI commit")
+    require(isinstance(raw["gpu_uuid"], str) and GPU_UUID.fullmatch(raw["gpu_uuid"]),
+            "expected GPU UUID from nvidia-smi -L")
+    require(type(raw["timeout_seconds"]) in (int, float)
+            and math.isfinite(raw["timeout_seconds"]) and raw["timeout_seconds"] > 0,
+            "timeout_seconds must be positive and finite")
+    hashes = raw["model_hashes"]
+    require(isinstance(hashes, dict) and set(hashes) == set(MODEL_FILES),
+            "expected hashes for exactly the three smoke model files")
+    for name, digest in hashes.items():
+        require(isinstance(digest, str) and SHA256.fullmatch(digest), "invalid model SHA-256: " + name)
+        require((Path(raw["models"]) / name).is_file(), "missing model: " + name)
+    scratch = Path(raw["scratch"])
+    for protected in (ROOT, Path(raw["comfyui"]), Path(raw["models"]), Path(raw["python"]).parent):
+        require(not scratch.is_relative_to(protected) and not protected.is_relative_to(scratch),
+                "scratch must be separate from checkout, installation and model directories")
+    return raw
+
+
+def verify_revision(root, revision):
+    require(git(root, "rev-parse", "--verify", revision + "^{commit}") == revision,
+            "incorrect pinned revision: " + revision)
+
+
+def snapshot(revision, directory, *, root=ROOT):
+    """Archive only the tracked package; never copy the active installation."""
+    verify_revision(root, revision)
+    directory = Path(directory)
+    directory.mkdir()
+    archive = directory.parent / (directory.name + ".zip")
+    subprocess.run(["git", "-C", str(root), "archive", "--format=zip",
+                    "--output=" + str(archive), revision, *ARCHIVE_PATHS], check=True)
+    with zipfile.ZipFile(archive) as source:
+        for member in source.infolist():
+            parts = PurePosixPath(member.filename).parts
+            require(parts and parts[0] in ARCHIVE_PATHS and ".." not in parts
+                    and not PurePosixPath(member.filename).is_absolute()
+                    and "\\" not in member.filename and ":" not in member.filename
+                    and (member.external_attr >> 16) & 0o170000 != 0o120000,
+                    "unexpected archive member: " + member.filename)
+            require((directory / member.filename).resolve().is_relative_to(directory.resolve()),
+                    "archive member escapes snapshot")
+        source.extractall(directory)
+    archive.unlink()
+    return source_hashes(directory)
+
+
+def source_hashes(directory):
+    directory = Path(directory)
+    return {p.relative_to(directory).as_posix(): sha_file(p)
+            for p in sorted(directory.rglob("*")) if p.is_file()}
+
+
+def verify_snapshot(directory, hashes):
+    require(source_hashes(directory) == hashes, "snapshot content mismatch")
+
+
+def verify_imports(directory, hashes, modules=None):
+    """Check all loaded snapshot modules, including late imports after inference."""
+    root = Path(directory).resolve()
+    modules = sys.modules if modules is None else modules
+    for name, module in tuple(modules.items()):
+        if name == PACKAGE or name.startswith(PACKAGE + "."):
+            path = Path(module.__file__).resolve()
+            require(path.is_relative_to(root), "snapshot import escaped: " + name)
+            relative = path.relative_to(root).as_posix()
+            require(relative in hashes and sha_file(path) == hashes[relative],
+                    "unverified snapshot import: " + name)
+    require(PACKAGE + ".nodes" in modules, "snapshot nodes were not imported")
+
+
+def child_env(config, directory, environ=None):
+    env = dict(os.environ if environ is None else environ)
+    for key in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF",
+                "PYTORCH_NO_CUDA_MEMORY_CACHING", "CUDA_LAUNCH_BLOCKING",
+                "PYTHONPATH", "PYTHONHOME"):
+        env.pop(key, None)
+    env["CUDA_VISIBLE_DEVICES"] = config["gpu_uuid"]
+    env["HIP_VISIBLE_DEVICES"] = "0"
+    env["HF_HUB_DISABLE_TELEMETRY"] = env["DO_NOT_TRACK"] = "1"
+    env["HF_HUB_OFFLINE"] = env["TRANSFORMERS_OFFLINE"] = "1"
+    for key, suffix in {
+        "TEMP": "os-temp", "TMP": "os-temp", "TMPDIR": "os-temp",
+        "XDG_CACHE_HOME": "cache", "HF_HOME": "hf-cache",
+        "TORCH_HOME": "torch-cache", "CUDA_CACHE_PATH": "cuda-cache",
+        "TRITON_CACHE_DIR": "triton-cache", "TORCHINDUCTOR_CACHE_DIR": "inductor-cache",
+    }.items():
+        env[key] = str(Path(directory) / suffix)
+    return env
+
+
+def build_child_command(config, spec_path):
+    return [config["python"], "-I", "-B", str(RUNNER), "_child", str(spec_path)]
+
+
+def run_child(command, *, env, cwd, timeout, log_path, report_path):
+    """Always retain local logs. A timeout is failure, not cleanup evidence."""
+    with Path(log_path).open("wb") as log:
+        try:
+            completed = subprocess.run(command, env=env, cwd=cwd, stdout=log,
+                                       stderr=subprocess.STDOUT, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"status": "timeout", "timeout_seconds": timeout}
+        except OSError as exc:
+            return {"status": "launch_failed", "error": str(exc)}
+    try:
+        report = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        report = {}
+    if completed.returncode or report.get("status") != "passed":
+        return {"status": "failed", "returncode": completed.returncode, "child": report}
+    return report
+
+
+def initialize_runtime(config, directory):
+    """Mirror required launcher-only pre-Torch setup; import main for AIMDO."""
+    comfy = Path(config["comfyui"])
+    base = Path(directory) / "base"
+    for name in ("input", "output", "user", "temp", "custom_nodes", "previews"):
+        (base / name).mkdir(parents=True)
+    require("torch" not in sys.modules, "Torch imported before allocator setup")
+    sys.path.insert(0, str(comfy))
+    sys.argv = [str(comfy / "main.py"), "--base-directory", str(base),
+                "--models-directory", config["models"], "--disable-all-custom-nodes",
+                "--offline", "--disable-assets", "--disable-auto-launch",
+                "--cache-none", "--use-ck-attention", "--cuda-device", "0", "--cuda-malloc"]
+    import comfy.options
+    comfy.options.enable_args_parsing()
+    import cuda_malloc  # installed launcher module sets allocator before Torch
+    require("torch" not in sys.modules, "allocator bootstrap imported Torch early")
+    main = importlib.import_module("main")
+    import torch
+    import av
+    import numpy as np
+    import folder_paths
+    import comfy.memory_management as memory
+    import comfy.model_management as management
+    import comfy.model_patcher as patcher
+    from comfy.ldm.modules import attention
+
+    require(Path(main.__file__).resolve() == comfy / "main.py", "wrong ComfyUI main")
+    require(Path(cuda_malloc.__file__).resolve() == comfy / "cuda_malloc.py", "wrong allocator module")
+    require(Path(folder_paths.__file__).resolve() == comfy / "folder_paths.py", "wrong folder_paths")
+    require(torch.cuda.is_available() and torch.cuda.device_count() == 1, "expected one visible CUDA device")
+    device = management.get_torch_device()
+    require(device.type == "cuda" and device.index == 0, "wrong ComfyUI device")
+    properties = torch.cuda.get_device_properties(device)
+    uuid = str(properties.uuid).lower().removeprefix("gpu-")
+    require(uuid == config["gpu_uuid"].lower().removeprefix("gpu-"), "wrong physical GPU")
+    allocator = torch.cuda.memory.get_allocator_backend()
+    require(allocator == "cudaMallocAsync", "wrong CUDA allocator: " + allocator)
+    require(memory.aimdo_enabled and patcher.CoreModelPatcher is patcher.ModelPatcherDynamic,
+            "DynamicVRAM not initialized")
+    require(attention.optimized_attention is attention.attention_comfy_kitchen_int8,
+            "CK attention not active")
+    require(Path(folder_paths.models_dir).resolve() == Path(config["models"]), "wrong model root")
+    require(Path(folder_paths.get_temp_directory()).resolve() == base / "temp", "wrong temp directory")
+    require(Path(folder_paths.get_output_directory()).resolve() == base / "output", "wrong output directory")
+    require(Path(folder_paths.get_user_directory()).resolve() == base / "user", "wrong user directory")
+    require([Path(p).resolve() for p in folder_paths.get_folder_paths("custom_nodes")] == [base / "custom_nodes"],
+            "unexpected custom node search path")
+    info = dict(python=sys.version, executable=sys.executable, torch=str(torch.__version__),
+                torch_cuda_build=torch.version.cuda, pyav=av.__version__, numpy=np.__version__,
+                comfyui_revision=config["comfyui_revision"], comfyui_main=str(main.__file__),
+                gpu=properties.name, gpu_uuid=str(properties.uuid), device=str(device),
+                allocator=allocator, aimdo_enabled=bool(memory.aimdo_enabled),
+                patcher=patcher.CoreModelPatcher.__name__, attention=attention.optimized_attention.__name__)
+    return torch, av, np, folder_paths, info
+
+
+def load_snapshot_package(directory, hashes):
+    root = Path(directory).resolve()
+    verify_snapshot(root, hashes)
+    require(not any(n == PACKAGE or n.startswith(PACKAGE + ".") for n in sys.modules),
+            "snapshot package already imported")
+    spec = importlib.util.spec_from_file_location(
+        PACKAGE, root / "__init__.py", submodule_search_locations=[str(root)])
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[PACKAGE] = package
+    spec.loader.exec_module(package)
+    nodes = importlib.import_module(PACKAGE + ".nodes")
+    verify_imports(root, hashes)
+    return nodes
+
+
+def verify_models(config, folder_paths):
+    resolved = Path(folder_paths.get_full_path_or_raise(
+        "recavsr", Path(MODEL_FILES[0]).name)).resolve()
+    for relative in MODEL_FILES:
+        expected = (Path(config["models"]) / relative).resolve()
+        actual = (resolved.parent / Path(relative).name).resolve()
+        require(actual == expected, "model resolved outside pinned location: " + relative)
+        require(sha_file(actual) == config["model_hashes"][relative], "model hash mismatch: " + relative)
+    return str(resolved)
+
+
+def make_fixture(av, np, path):
+    """One synthetic RGB frame; no private inputs or internet downloads."""
+    y, x = np.indices((HEIGHT, WIDTH))
+    rgb = np.stack(((x + y) % 256, (2 * x + y) % 256, (x + 3 * y) % 256), axis=-1).astype(np.uint8)
+    with av.open(str(path), "w", format="matroska") as container:
+        stream = container.add_stream("ffv1", rate=FPS)
+        stream.width, stream.height, stream.pix_fmt = WIDTH, HEIGHT, "bgr0"
+        frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+        frame.pts, frame.time_base = 0, Fraction(1, FPS)
+        container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+    with av.open(str(path)) as container:
+        decoded = list(container.decode(video=0))
+        require(len(decoded) == 1 and np.array_equal(decoded[0].to_ndarray(format="rgb24"), rgb),
+                "synthetic fixture round trip failed")
+
+
+def inspect_output(av, path):
+    with av.open(str(path)) as container:
+        require(len(container.streams.video) == 1 and not container.streams.audio,
+                "wrong stream inventory")
+        stream = container.streams.video[0]
+        require(stream.codec_context.name == "hevc", "wrong encoded codec")
+        require(stream.average_rate == FPS, "wrong output FPS")
+        require((stream.width, stream.height) == (WIDTH * SCALE, HEIGHT * SCALE), "wrong output geometry")
+        count = 0
+        for frame in container.decode(stream):
+            require(frame.pts is not None and frame.time_base is not None
+                    and frame.pts * frame.time_base == Fraction(count, FPS), "wrong output PTS")
+            require((frame.width, frame.height) == (WIDTH * SCALE, HEIGHT * SCALE), "wrong decoded geometry")
+            count += 1
+        require(count == 1, "wrong decoded frame count")
+        return dict(frames=count, width=stream.width, height=stream.height,
+                    fps=str(stream.average_rate), codec=stream.codec_context.name, audio=False)
+
+
+def run_smoke(nodes, torch, av, np, directory, folder_paths):
+    """Forward real model/session/Writer calls; observe native codec and step."""
+    from comfy_api.latest import InputImpl
+    directory = Path(directory)
+    fixture = directory / "synthetic.mkv"
+    make_fixture(av, np, fixture)
+    events = {"encoder": [], "steps": 0}
+    original_writer, original_stream = nodes.Writer, nodes.VideoStream
+
+    class ObservedWriter(original_writer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            events["encoder"].append(self.stream.codec_context.name)
+
+    class ObservedStream(original_stream):
+        def step(self, *args, **kwargs):
+            result = super().step(*args, **kwargs)
+            events["steps"] += 1
+            return result
+
+    nodes.Writer, nodes.VideoStream = ObservedWriter, ObservedStream
+    try:
+        with torch.inference_mode():
+            start = time.perf_counter()
+            model = nodes.ReCaVSRLoader.execute(Path(MODEL_FILES[0]).name).result[0]
+            require(model.transformer.is_dynamic() and model.decoder.is_dynamic(), "model patchers are not dynamic")
+            require("int8" in str(model.precision).lower(), "expected INT8 transformer")
+            loaded = time.perf_counter()
+            output = nodes.ReCaVSRUpscale.execute(
+                model, scale=SCALE, color_fix="none", seed=42, decoder="flashdecoder",
+                kernels="fast", kv_offload=False, encoder="auto",
+                video=InputImpl.VideoFromFile(str(fixture))).result[0]
+            elapsed = time.perf_counter() - loaded
+    finally:
+        nodes.Writer, nodes.VideoStream = original_writer, original_stream
+    require(events["encoder"] == ["hevc_nvenc"] and events["steps"] == 1,
+            "unexpected actual encoder or transformer activity: " + repr(events))
+    path = Path(output.get_stream_source()).resolve()
+    output_root = Path(folder_paths.get_temp_directory()).resolve() / "recavsr"
+    require(path.parent == output_root and path.is_file(), "missing or unexpected node output path")
+    require(list(output_root.glob("*.mp4")) == [path], "unexpected additional outputs")
+    result = inspect_output(av, path)
+    return dict(model_load_seconds=loaded - start, upscale_seconds=elapsed,
+                output=str(path), media=result, activity=events, fixture_sha256=sha_file(fixture))
+
+
+def native_child(spec_path):
+    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    directory = Path(spec_path).resolve().parent
+    report_path = directory / "report.json"
+    report = {"status": "failed", "variant": spec["variant"], "revision": spec["revision"]}
+    try:
+        require(REVISIONS[spec["variant"]] == spec["revision"], "wrong revision in child")
+        require(sha_file(RUNNER) == spec["runner_sha256"], "runner changed")
+        config = spec["config"]
+        require(Path(sys.executable).resolve() == Path(config["python"]), "wrong embedded executable")
+        verify_revision(config["comfyui"], config["comfyui_revision"])
+        torch, av, np, folders, info = initialize_runtime(config, directory)
+        report["runtime"] = info
+        nodes = load_snapshot_package(spec["source"], spec["source_hashes"])
+        report["transformer_path"] = verify_models(config, folders)
+        if spec["mode"] == "smoke":
+            report["smoke"] = run_smoke(nodes, torch, av, np, directory, folders)
+        verify_imports(spec["source"], spec["source_hashes"])
+        verify_snapshot(spec["source"], spec["source_hashes"])
+        report["status"] = "passed"
+    except BaseException:
+        report["error"] = traceback.format_exc()
+        traceback.print_exc()
+    write_json(report_path, report)
+    return 0 if report["status"] == "passed" else 1
+
+
+def controller(args):
+    config = load_manifest(args.manifest)
+    for revision in REVISIONS.values():
+        verify_revision(ROOT, revision)
+    verify_revision(config["comfyui"], config["comfyui_revision"])
+    if args.dry_run:
+        print(json.dumps({"mode": args.mode, "revisions": REVISIONS,
+                          "command": build_child_command(config, "<local-spec.json>"),
+                          "fixture": "synthetic one-frame FFV1",
+                          "allocator": "cudaMallocAsync", "attention": "CK",
+                          "runner_sha256": sha_file(RUNNER)}, indent=2))
+        return 0
+    scratch = Path(config["scratch"])
+    scratch.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix="stage1d-", dir=scratch))
+    print("Local run directory:", run, flush=True)
+    summary = {"status": "failed", "mode": args.mode, "runner_sha256": sha_file(RUNNER), "children": []}
+    try:
+        require(shutil.disk_usage(run).free >= 2 * 1024**3, "less than 2 GiB scratch space")
+        for variant, revision in REVISIONS.items():
+            directory = run / variant
+            directory.mkdir()
+            source = directory / "source"
+            hashes = snapshot(revision, source)
+            spec = dict(variant=variant, revision=revision, mode=args.mode, config=config,
+                        source=str(source), source_hashes=hashes, runner_sha256=summary["runner_sha256"])
+            spec_path = directory / "spec.json"
+            write_json(spec_path, spec)
+            env = child_env(config, directory)
+            for key in ("TEMP", "XDG_CACHE_HOME", "HF_HOME", "TORCH_HOME",
+                        "CUDA_CACHE_PATH", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
+                Path(env[key]).mkdir(parents=True, exist_ok=True)
+            report = run_child(build_child_command(config, spec_path), env=env, cwd=directory,
+                               timeout=config["timeout_seconds"], log_path=directory / "child.log",
+                               report_path=directory / "report.json")
+            summary["children"].append(dict(variant=variant, revision=revision, result=report))
+            write_json(run / "summary.json", summary)
+            print(variant, report["status"], flush=True)
+            require(report["status"] == "passed", variant + " child failed; inspect local report/log")
+        summary["status"] = "passed"
+    except Exception:
+        summary["error"] = traceback.format_exc()
+        traceback.print_exc()
+    finally:
+        write_json(run / "summary.json", summary)
+    return 0 if summary["status"] == "passed" else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="mode", required=True)
+    for name in ("preflight", "smoke"):
+        command = sub.add_parser(name)
+        command.add_argument("--manifest", required=True, type=Path)
+        command.add_argument("--dry-run", action="store_true")
+    child = sub.add_parser("_child")
+    child.add_argument("spec", type=Path)
+    args = parser.parse_args()
+    return native_child(args.spec) if args.mode == "_child" else controller(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -269,3 +269,37 @@ New-Item -ItemType Directory -Path $ReviewTemp -Force | Out-Null
 & ".\.venv\Scripts\python.exe" -B -m pytest -q -p no:cacheprovider --basetemp "$ReviewTemp\full"
 ```
 Independent activation review should inspect real installed ComfyUI interfaces read-only, verify actual node delegation and source-equivalent tensor expressions and activation decisions, test real/stubbed progress and consuming cancellation, compare schema/defaults against baseline, audit retired call sites, verify reference-order regression rejects old path or substituted references, run focused/full CPU and confirm final hosted results, repeat four gap mutations and additional meaningful activation mutations. No GPU inference, deployment or merge authorized by CPU acceptance alone. Historical native Writer runner remains pinned to 428a541; no guard bypass.
+
+
+## Stage 1D.1 native preflight and synthetic smoke (local only)
+
+Use the separate development checkout with both exact revision objects available. Stop the regular ComfyUI server first. Use an existing embedded Python, Git on PATH, the installed ComfyUI checkout and its shared model root. The runner does not install packages or download weights. It requires a local JSON manifest (not tracked; keep it outside the repository) with absolute paths. Example schema, with placeholders to replace locally:
+
+```json
+{
+  "comfyui": "X:/path/to/ComfyUI",
+  "python": "X:/path/to/python_embeded/python.exe",
+  "models": "X:/path/to/shared/models",
+  "scratch": "X:/validation-scratch",
+  "comfyui_revision": "<40 lowercase hex digits>",
+  "gpu_uuid": "<GPU UUID from nvidia-smi -L>",
+  "model_hashes": {
+    "recavsr/transformer_int8_convrot.safetensors": "<64 lowercase hex digits>",
+    "recavsr/flashdecoder.safetensors": "<64 lowercase hex digits>",
+    "recavsr/prompt.safetensors": "<64 lowercase hex digits>"
+  },
+  "timeout_seconds": 600
+}
+```
+
+Use git rev-parse HEAD in the installed ComfyUI checkout, nvidia-smi -L, and PowerShell Get-FileHash -Algorithm SHA256 (lowercase the results) to populate the local pins. Confirm scratch is separate from the checkout, installation and model root; each execution creates a fresh invocation directory, requiring at least 2 GiB free. No private media is required or accepted by this smoke.
+
+```powershell
+& $EZi -I -B .\tests\runtime\inference_validation.py preflight --manifest $Manifest --dry-run
+& $EZi -I -B .\tests\runtime\inference_validation.py preflight --manifest $Manifest
+& $EZi -I -B .\tests\runtime\inference_validation.py smoke --manifest $Manifest
+```
+
+Dry run is standard-library only; validates local paths and exact revision availability, prints a plan, and does not create scratch files. Preflight initializes actual ComfyUI/CUDA and checks the package and model identities without model inference. Smoke repeats bootstrap checks and executes actual loader/upscale on one generated lossless FFV1 frame at 320x240/30fps, expecting one 1280x960 HEVC output frame with no audio. Verify actual HEVC NVENC and one transformer step, independent decode, timestamps and output handoff. Run baseline then candidate in separate fresh processes. Reports and child logs remain inside the newly created scratch invocation directory; review them locally, including bootstrap failures, before sharing any sanitized summary. No reports or media are uploaded by the runner. A timed-out subprocess is failure, not a successful production abort. Remove only known invocation directories manually when finished.
+
+Use pytest tests/unit/test_inference_validation.py for focused Torch-free controller checks and the full CPU suite for regression. The pinned production candidate remains 5648b5a even when the test-only runner commit advances. Native results and independent review remain required; CPU tests do not verify the actual headless bootstrap or model math.
