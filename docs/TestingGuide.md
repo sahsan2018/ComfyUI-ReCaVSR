@@ -307,3 +307,19 @@ Use pytest tests/unit/test_inference_validation.py for focused Torch-free contro
 
 ### Stage 1D.1 bootstrap correction
 Initial independent review of runner 6d6311c: 17 focused cases passed; 543 passed and one existing permission skip locally, and 544 passed on each hosted platform. Dry run passed. Baseline native preflight reached installed ComfyUI startup but failed at the first module identity check because import comfy.options rebound the local filesystem-path variable comfy to the package. No completed native preflight or smoke result exists at that revision. Rename the filesystem variable to comfy_root throughout initialize_runtime without relaxing checks. The controlled-runtime regression exercises the actual function with Python package-shaped substitute modules and rejects each of the three incorrect module source locations; it is not evidence of real CUDA initialization. The manifest fixture uses an explicit synthetic checkout root so its scratch separation is independent of pytest temporary directory placement; real checkout protection is unchanged. Repeat focused and full CPU tests and both hosted jobs, independently demonstrate rejection of the original name collision, then repeat both complete native preflights before smoke. Preserve all privacy restrictions, pinned production revisions and existing runtime. No parity, deployment or merge authorized.
+
+
+### Stage 1D.1 acceptance and Stage 1D.2A commands
+Independent review accepted 8749c7d after both complete preflights and one-frame native smokes. Reuse the approved manifest, existing embedded runtime and pinned source revisions; keep the regular server stopped. Existing preflight/smoke commands remain available. The new parity command accepts only synthetic 1- and 30-frame cases in this substage.
+
+```powershell
+& $EZi -I -B .\tests\runtime\inference_validation.py parity --manifest $Manifest --dry-run
+& $EZi -I -B .\tests\runtime\inference_validation.py parity --manifest $Manifest --frames 1
+& $EZi -I -B .\tests\runtime\inference_validation.py parity --manifest $Manifest --frames 30
+# Optional: repeat a mismatched case with local raw RGB8 and metrics
+& $EZi -I -B .\tests\runtime\inference_validation.py parity --manifest $Manifest --frames 30 --raw
+```
+
+Omitting --frames runs both cases in order and stops at the first failed gate. Each case runs baseline then candidate in separate fresh processes; each child loads patchers once and executes one independently checked warm-up plus two captured runs, fixed seed and fresh sessions. Verify model/runner/helper/package identity, input decoded pixel and PTS identity (not container bytes), session and completed-step counts (1 or 3), actual HEVC NVENC, distinct committed outputs and independent video decode. The capture helper is loaded from its explicit sibling path under -I and hashed. Hashes are ordered; differences list zero-based frame indices. The summary contains baseline and candidate repeatability and both matched comparisons. Only exact results pass; baseline_unstable, candidate_unstable or mismatch is a failed numerical gate requiring review. Raw mode additionally verifies the raw captures against hashes and calculates bounded frame-by-frame error metrics, with null PSNR for exact equality. At 1280x960 RGB8, 30 frames cost about 111 MB per capture, four captures about 442 MB, plus outputs and caches. Keep all manifests, raw reports, hashes, media and logs local; never upload private data. Capture runs are not performance benchmarks.
+
+Focused CPU: pytest tests/unit/test_inference_validation.py tests/unit/test_inference_capture.py; then full suite and independent review. Confirm preflight/smoke regressions and real native capture, not just the controlled node tests. Do not run the broader matrix, private clips, VAE trials or long benchmarks until 1D.2A is accepted and next scope approved.

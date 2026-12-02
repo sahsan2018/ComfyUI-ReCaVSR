@@ -5,6 +5,7 @@ process per pinned revision initializes actual ComfyUI, not a mock runtime.
 Do not publish local manifests, reports, logs, model hashes or private media.
 """
 import argparse
+from contextlib import nullcontext
 import hashlib
 import importlib
 import importlib.util
@@ -24,6 +25,9 @@ from fractions import Fraction
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = Path(__file__).resolve()
+CAPTURE_PATH = RUNNER.with_name("inference_capture.py")
+PARITY_FRAMES = (1, 30)
+PARITY_REPEATS = 2
 REVISIONS = {
     "baseline": "a9c5b9bfe3c1e46f4158b8d0ac210ac4a888b97f",
     "candidate": "5648b5aee301124b112f21a6f34ea44ce57cd84e",
@@ -281,24 +285,45 @@ def verify_models(config, folder_paths):
     return str(resolved)
 
 
-def make_fixture(av, np, path):
-    """One synthetic RGB frame; no private inputs or internet downloads."""
+def fixture_pixels(np, index):
     y, x = np.indices((HEIGHT, WIDTH))
-    rgb = np.stack(((x + y) % 256, (2 * x + y) % 256, (x + 3 * y) % 256), axis=-1).astype(np.uint8)
+    return np.stack(((x + y + 7 * index) % 256, (2 * x + y + 13 * index) % 256,
+                     (x + 3 * y + 19 * index) % 256), axis=-1).astype(np.uint8)
+
+
+def make_fixture(av, np, path, frames=1):
+    """Generate and independently decode ordered lossless synthetic RGB8."""
+    require(type(frames) is int and 1 <= frames <= 256, "invalid synthetic frame count")
     with av.open(str(path), "w", format="matroska") as container:
         stream = container.add_stream("ffv1", rate=FPS)
         stream.width, stream.height, stream.pix_fmt = WIDTH, HEIGHT, "bgr0"
-        frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
-        frame.pts, frame.time_base = 0, Fraction(1, FPS)
-        container.mux(stream.encode(frame))
+        for index in range(frames):
+            frame = av.VideoFrame.from_ndarray(fixture_pixels(np, index), format="rgb24")
+            frame.pts, frame.time_base = index, Fraction(1, FPS)
+            container.mux(stream.encode(frame))
         container.mux(stream.encode())
+    hashes, pts = [], []
     with av.open(str(path)) as container:
-        decoded = list(container.decode(video=0))
-        require(len(decoded) == 1 and np.array_equal(decoded[0].to_ndarray(format="rgb24"), rgb),
-                "synthetic fixture round trip failed")
+        require(len(container.streams.video) == 1 and not container.streams.audio, "wrong fixture streams")
+        stream = container.streams.video[0]
+        require(stream.average_rate == FPS, "wrong fixture FPS")
+        for index, frame in enumerate(container.decode(stream)):
+            require(index < frames, "too many fixture frames")
+            rgb = frame.to_ndarray(format="rgb24")
+            require(np.array_equal(rgb, fixture_pixels(np, index)), "synthetic fixture round trip failed")
+            require(frame.pts is not None and frame.time_base is not None, "missing fixture timestamp")
+            stamp = frame.pts * frame.time_base
+            # Matroska stores 30 fps timestamps on its millisecond time base.
+            require(abs(stamp - Fraction(index, FPS)) <= frame.time_base, "wrong fixture timestamp")
+            require(not pts or stamp > Fraction(pts[-1]), "non-increasing fixture timestamp")
+            pts.append(str(stamp))
+            hashes.append(hashlib.sha256(rgb.tobytes(order="C")).hexdigest())
+    require(len(hashes) == frames and len(set(hashes)) == frames, "wrong fixture count/identity")
+    return dict(frames=frames, width=WIDTH, height=HEIGHT, fps=str(FPS),
+                frame_sha256=hashes, pts=pts)
 
 
-def inspect_output(av, path):
+def inspect_output(av, path, frames=1):
     with av.open(str(path)) as container:
         require(len(container.streams.video) == 1 and not container.streams.audio,
                 "wrong stream inventory")
@@ -312,7 +337,7 @@ def inspect_output(av, path):
                     and frame.pts * frame.time_base == Fraction(count, FPS), "wrong output PTS")
             require((frame.width, frame.height) == (WIDTH * SCALE, HEIGHT * SCALE), "wrong decoded geometry")
             count += 1
-        require(count == 1, "wrong decoded frame count")
+        require(count == frames, "wrong decoded frame count")
         return dict(frames=count, width=stream.width, height=stream.height,
                     fps=str(stream.average_rate), codec=stream.codec_context.name, audio=False)
 
@@ -363,6 +388,153 @@ def run_smoke(nodes, torch, av, np, directory, folder_paths):
                 output=str(path), media=result, activity=events, fixture_sha256=sha_file(fixture))
 
 
+
+def load_capture_module(expected_hash):
+    # -I excludes the runner's directory from sys.path; use the exact sibling.
+    require(sha_file(CAPTURE_PATH) == expected_hash, "capture helper changed")
+    spec = importlib.util.spec_from_file_location("_recavsr_inference_capture", CAPTURE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    require(Path(module.__file__).resolve() == CAPTURE_PATH, "wrong capture helper")
+    return module
+
+
+def plan_jobs(mode, frames=None):
+    if mode != "parity":
+        return [dict(name=variant, variant=variant, revision=revision)
+                for variant, revision in REVISIONS.items()]
+    counts = PARITY_FRAMES if frames is None else (frames,)
+    require(all(n in PARITY_FRAMES for n in counts), "unsupported parity case")
+    return [dict(name=f"frames-{count}-{variant}", variant=variant,
+                 revision=revision, frames=count)
+            for count in counts for variant, revision in REVISIONS.items()]
+
+
+def run_parity(nodes, torch, av, np, directory, folder_paths, capture_module, frames, raw=False):
+    """One warm-up plus two captured executions with the same loaded patchers."""
+    from comfy_api.latest import InputImpl
+    directory = Path(directory)
+    fixture = directory / "synthetic.mkv"
+    identity = make_fixture(av, np, fixture, frames)
+    fixture_sha = sha_file(fixture)
+    video_io = sys.modules[nodes.__package__ + ".recavsr.video_io"]
+    original_writer, original_stream = nodes.Writer, nodes.VideoStream
+    original_decoder = nodes.DecoderStream
+    output_root = Path(folder_paths.get_temp_directory()).resolve() / "recavsr"
+    paths = set()
+    runs = []
+    with torch.inference_mode():
+        start = time.perf_counter()
+        model = nodes.ReCaVSRLoader.execute(Path(MODEL_FILES[0]).name).result[0]
+        require(model.transformer.is_dynamic() and model.decoder.is_dynamic(), "model patchers are not dynamic")
+        require("int8" in str(model.precision).lower(), "expected INT8 transformer")
+        load_seconds = time.perf_counter() - start
+        for index in range(PARITY_REPEATS + 1):
+            events = dict(encoder=[], streams=0, decoders=0, steps=0)
+
+            class ObservedWriter(original_writer):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    events["encoder"].append(self.stream.codec_context.name)
+
+            class ObservedStream(original_stream):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    events["streams"] += 1
+
+                def step(self, *args, **kwargs):
+                    result = super().step(*args, **kwargs)
+                    events["steps"] += 1
+                    return result
+
+            class ObservedDecoder(original_decoder):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    events["decoders"] += 1
+
+            capture = None
+            if index:
+                raw_path = directory / f"repeat-{index}.rgb8" if raw else None
+                capture = capture_module.RGB8Capture(WIDTH * SCALE, HEIGHT * SCALE, frames, raw_path)
+            context = capture_module.observe_writer(video_io, capture) if capture else nullcontext()
+            nodes.Writer, nodes.VideoStream, nodes.DecoderStream = ObservedWriter, ObservedStream, ObservedDecoder
+            try:
+                start = time.perf_counter()
+                with context:
+                    output = nodes.ReCaVSRUpscale.execute(
+                        model, scale=SCALE, color_fix="none", seed=42, decoder="flashdecoder",
+                        kernels="fast", kv_offload=False, encoder="auto",
+                        video=InputImpl.VideoFromFile(str(fixture))).result[0]
+                elapsed = time.perf_counter() - start
+            finally:
+                nodes.Writer, nodes.VideoStream, nodes.DecoderStream = (
+                    original_writer, original_stream, original_decoder)
+            steps = 1 + (max(0, frames - 21) + 7) // 8
+            require(events == dict(encoder=["hevc_nvenc"], streams=1, decoders=1, steps=steps),
+                    "unexpected inference activity: " + repr(events))
+            path = Path(output.get_stream_source()).resolve()
+            require(path.parent == output_root and path.is_file() and path not in paths,
+                    "missing, unexpected or reused node output path")
+            paths.add(path)
+            require(set(output_root.glob("*.mp4")) == paths, "unexpected additional outputs")
+            result = dict(output=str(path), media=inspect_output(av, path, frames),
+                          activity=events, upscale_seconds=elapsed)
+            if capture:
+                result["capture"] = capture.report()
+            runs.append(result)
+    require(sha_file(fixture) == fixture_sha, "synthetic fixture changed during inference")
+    return dict(input=identity, fixture_sha256=fixture_sha, seed=42, scale=SCALE,
+                decoder="flashdecoder", color_fix="none", kernels="fast",
+                model_load_seconds=load_seconds, warmup=runs[0], repetitions=runs[1:])
+
+
+def evaluate_parity(capture_module, baseline, candidate, frames, *, raw=False):
+    """Compare matched inputs and two warmed repetitions; no implicit tolerance."""
+    for report in (baseline, candidate):
+        require(report.get("seed") == 42 and report.get("scale") == SCALE
+                and report.get("decoder") == "flashdecoder" and report.get("color_fix") == "none"
+                and report.get("kernels") == "fast", "unexpected parity configuration")
+        identity = report["input"]
+        require(identity["frames"] == frames and identity["width"] == WIDTH
+                and identity["height"] == HEIGHT and identity["fps"] == str(FPS)
+                and len(identity["frame_sha256"]) == frames and len(identity["pts"]) == frames
+                and len(set(identity["frame_sha256"])) == frames, "invalid input identity")
+        repetitions = report["repetitions"]
+        require(len(repetitions) == PARITY_REPEATS, "incomplete parity repetitions")
+        runs = [report["warmup"], *repetitions]
+        require(len({run["output"] for run in runs}) == len(runs), "reused output path")
+        for index, run in enumerate(runs):
+            require(run["media"] == dict(frames=frames, width=WIDTH * SCALE, height=HEIGHT * SCALE,
+                                         fps=str(FPS), codec="hevc", audio=False), "wrong parity output media")
+            require(run["activity"] == dict(encoder=["hevc_nvenc"], streams=1, decoders=1,
+                                            steps=1 + (max(0, frames - 21) + 7) // 8),
+                    "wrong parity activity")
+            if index:
+                c = run["capture"]
+                capture_module.validate_report(c)
+                require(c["frames"] == frames and c["width"] == WIDTH * SCALE
+                        and c["height"] == HEIGHT * SCALE, "wrong capture geometry/count")
+                require(bool(c.get("raw_path")) == raw, "wrong raw capture option")
+    require(baseline["input"] == candidate["input"], "baseline and candidate input pixels/PTS differ")
+    a, b = (r["capture"] for r in baseline["repetitions"])
+    c, d = (r["capture"] for r in candidate["repetitions"])
+    comparisons = {
+        "baseline_repeatability": capture_module.compare_captures(a, b),
+        "candidate_repeatability": capture_module.compare_captures(c, d),
+        "matched_repeat_1": capture_module.compare_captures(a, c),
+        "matched_repeat_2": capture_module.compare_captures(b, d),
+    }
+    if not comparisons["baseline_repeatability"]["exact"]:
+        status = "baseline_unstable"
+    elif not comparisons["candidate_repeatability"]["exact"]:
+        status = "candidate_unstable"
+    elif not all(c["exact"] for c in comparisons.values()):
+        status = "mismatch"
+    else:
+        status = "exact"
+    return dict(frames=frames, status=status, comparisons=comparisons)
+
+
 def native_child(spec_path):
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     directory = Path(spec_path).resolve().parent
@@ -380,6 +552,12 @@ def native_child(spec_path):
         report["transformer_path"] = verify_models(config, folders)
         if spec["mode"] == "smoke":
             report["smoke"] = run_smoke(nodes, torch, av, np, directory, folders)
+        elif spec["mode"] == "parity":
+            capture_module = load_capture_module(spec["capture_sha256"])
+            report["capture_sha256"] = spec["capture_sha256"]
+            report["parity"] = run_parity(nodes, torch, av, np, directory, folders,
+                                          capture_module, spec["frames"], spec["raw"])
+            require(sha_file(CAPTURE_PATH) == spec["capture_sha256"], "capture helper changed")
         verify_imports(spec["source"], spec["source_hashes"])
         verify_snapshot(spec["source"], spec["source_hashes"])
         report["status"] = "passed"
@@ -395,10 +573,14 @@ def controller(args):
     for revision in REVISIONS.values():
         verify_revision(ROOT, revision)
     verify_revision(config["comfyui"], config["comfyui_revision"])
+    jobs = plan_jobs(args.mode, getattr(args, "frames", None))
+    is_parity = args.mode == "parity"
+    capture_hash = sha_file(CAPTURE_PATH) if is_parity else None
     if args.dry_run:
-        print(json.dumps({"mode": args.mode, "revisions": REVISIONS,
+        print(json.dumps({"mode": args.mode, "revisions": REVISIONS, "jobs": jobs,
+                          "capture_sha256": capture_hash, "raw": getattr(args, "raw", False),
                           "command": build_child_command(config, "<local-spec.json>"),
-                          "fixture": "synthetic one-frame FFV1",
+                          "fixture": "synthetic FFV1 (one warm-up, two captured repeats)" if is_parity else "synthetic one-frame FFV1",
                           "allocator": "cudaMallocAsync", "attention": "CK",
                           "runner_sha256": sha_file(RUNNER)}, indent=2))
         return 0
@@ -407,15 +589,22 @@ def controller(args):
     run = Path(tempfile.mkdtemp(prefix="stage1d-", dir=scratch))
     print("Local run directory:", run, flush=True)
     summary = {"status": "failed", "mode": args.mode, "runner_sha256": sha_file(RUNNER), "children": []}
+    if is_parity:
+        summary.update(capture_sha256=capture_hash, comparisons=[])
     try:
         require(shutil.disk_usage(run).free >= 2 * 1024**3, "less than 2 GiB scratch space")
-        for variant, revision in REVISIONS.items():
-            directory = run / variant
+        capture_module = load_capture_module(capture_hash) if is_parity else None
+        reports = {}
+        for job in jobs:
+            variant, revision = job["variant"], job["revision"]
+            directory = run / job["name"]
             directory.mkdir()
             source = directory / "source"
             hashes = snapshot(revision, source)
             spec = dict(variant=variant, revision=revision, mode=args.mode, config=config,
                         source=str(source), source_hashes=hashes, runner_sha256=summary["runner_sha256"])
+            if is_parity:
+                spec.update(capture_sha256=capture_hash, frames=job["frames"], raw=args.raw)
             spec_path = directory / "spec.json"
             write_json(spec_path, spec)
             env = child_env(config, directory)
@@ -425,10 +614,22 @@ def controller(args):
             report = run_child(build_child_command(config, spec_path), env=env, cwd=directory,
                                timeout=config["timeout_seconds"], log_path=directory / "child.log",
                                report_path=directory / "report.json")
-            summary["children"].append(dict(variant=variant, revision=revision, result=report))
+            summary["children"].append(dict(job=job["name"], variant=variant, revision=revision, result=report))
             write_json(run / "summary.json", summary)
             print(variant, report["status"], flush=True)
             require(report["status"] == "passed", variant + " child failed; inspect local report/log")
+            if is_parity:
+                require(report["variant"] == variant and report["revision"] == revision
+                        and report["capture_sha256"] == capture_hash, "wrong parity child report identity")
+                reports[(job["frames"], variant)] = report["parity"]
+                if variant == "candidate":
+                    count = job["frames"]
+                    comparison = evaluate_parity(capture_module, reports[(count, "baseline")],
+                                                 reports[(count, "candidate")], count, raw=args.raw)
+                    summary["comparisons"].append(comparison)
+                    write_json(run / "summary.json", summary)
+                    print(f"frames={count}: {comparison['status']}", flush=True)
+                    require(comparison["status"] == "exact", "numerical comparison requires review")
         summary["status"] = "passed"
     except Exception:
         summary["error"] = traceback.format_exc()
@@ -445,6 +646,11 @@ def main():
         command = sub.add_parser(name)
         command.add_argument("--manifest", required=True, type=Path)
         command.add_argument("--dry-run", action="store_true")
+    parity = sub.add_parser("parity")
+    parity.add_argument("--manifest", required=True, type=Path)
+    parity.add_argument("--dry-run", action="store_true")
+    parity.add_argument("--frames", type=int, choices=PARITY_FRAMES)
+    parity.add_argument("--raw", action="store_true", help="retain local RGB8 and compute error metrics")
     child = sub.add_parser("_child")
     child.add_argument("spec", type=Path)
     args = parser.parse_args()

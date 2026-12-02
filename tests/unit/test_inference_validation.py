@@ -225,3 +225,165 @@ def test_initialize_runtime_rejects_wrong_source(controlled_runtime, name, messa
     sys.modules[name].__file__ = str(directory / (name + ".py"))
     with pytest.raises(RuntimeError, match=message):
         iv.initialize_runtime(config, directory)
+
+
+@pytest.mark.parametrize("frames", [1, 30])
+def test_synthetic_fixture_order(tmp_path, frames):
+    import av
+    import numpy as np
+
+    path = tmp_path / "fixture.mkv"
+    identity = iv.make_fixture(av, np, path, frames)
+    with av.open(str(path)) as container:
+        decoded = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+    assert len(decoded) == frames
+    assert [tuple(f[0, 0]) for f in decoded] == [(7*i % 256, 13*i % 256, 19*i % 256) for i in range(frames)]
+    import hashlib
+    assert identity["frame_sha256"] == [hashlib.sha256(f.tobytes()).hexdigest() for f in decoded]
+
+
+def test_parity_plan_preserves_existing_modes():
+    assert [job["name"] for job in iv.plan_jobs("smoke")] == ["baseline", "candidate"]
+    assert iv.plan_jobs("preflight") == iv.plan_jobs("smoke")
+    assert [(j["frames"], j["variant"]) for j in iv.plan_jobs("parity")] == [
+        (1, "baseline"), (1, "candidate"), (30, "baseline"), (30, "candidate")]
+    assert len(iv.plan_jobs("parity", 30)) == 2
+    with pytest.raises(RuntimeError, match="unsupported"):
+        iv.plan_jobs("parity", 20)
+
+
+def test_capture_helper_identity():
+    assert iv.load_capture_module(iv.sha_file(iv.CAPTURE_PATH)).RGB8Capture
+    with pytest.raises(RuntimeError, match="helper changed"):
+        iv.load_capture_module("0" * 64)
+
+
+def parity_report(prefix, digests=("a", "a")):
+    def run(index, digest=None):
+        result = dict(output=f"{prefix}-{index}.mp4",
+                      media=dict(frames=1, width=1280, height=960, fps="30", codec="hevc", audio=False),
+                      activity=dict(encoder=["hevc_nvenc"], streams=1, decoders=1, steps=1))
+        if digest is not None:
+            result["capture"] = dict(width=1280, height=960, frames=1,
+                                     frame_sha256=[digest * 64], stream_sha256=digest * 64, raw_path=None)
+        return result
+    return dict(input=dict(frames=1, width=320, height=240, fps="30",
+                           frame_sha256=["0" * 64], pts=["0"]),
+                seed=42, scale=4, decoder="flashdecoder", color_fix="none", kernels="fast",
+                warmup=run(0), repetitions=[run(1, digests[0]), run(2, digests[1])])
+
+
+@pytest.mark.parametrize("baseline,candidate,status", [
+    (("a", "a"), ("a", "a"), "exact"),
+    (("a", "b"), ("a", "a"), "baseline_unstable"),
+    (("a", "a"), ("a", "b"), "candidate_unstable"),
+    (("a", "a"), ("b", "b"), "mismatch"),
+])
+def test_parity_classification(baseline, candidate, status):
+    cap = iv.load_capture_module(iv.sha_file(iv.CAPTURE_PATH))
+    result = iv.evaluate_parity(cap, parity_report("a", baseline), parity_report("b", candidate), 1)
+    assert result["status"] == status
+
+
+@pytest.mark.parametrize("mutation,message", [
+    ("input", "input pixels/PTS differ"), ("output", "reused output path"),
+    ("missing", "incomplete parity repetitions"), ("activity", "wrong parity activity"),
+    ("geometry", "wrong capture geometry/count"), ("raw", "wrong raw capture option"),
+])
+def test_parity_rejects_invalid_evidence(mutation, message):
+    cap = iv.load_capture_module(iv.sha_file(iv.CAPTURE_PATH))
+    a, b = parity_report("a"), parity_report("b")
+    repeat = b["repetitions"][0]
+    if mutation == "input":
+        b["input"]["pts"] = ["1"]
+    elif mutation == "output":
+        repeat["output"] = b["warmup"]["output"]
+    elif mutation == "missing":
+        b["repetitions"].pop()
+    elif mutation == "activity":
+        repeat["activity"]["steps"] = 2
+    elif mutation == "geometry":
+        repeat["capture"]["width"] = 1
+    elif mutation == "raw":
+        repeat["capture"]["raw_path"] = "unexpected.rgb8"
+    with pytest.raises(RuntimeError, match=message):
+        iv.evaluate_parity(cap, a, b, 1)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_repeated_native_adapter_with_controlled_nodes(tmp_path, monkeypatch, reuse):
+    """Actual repetition/capture control flow, fake node computation only."""
+    from contextlib import nullcontext
+    import numpy as np
+
+    cap = iv.load_capture_module(iv.sha_file(iv.CAPTURE_PATH))
+    root = tmp_path / "temp" / "recavsr"
+    root.mkdir(parents=True)
+    calls = []
+    module = ModuleType("comfy_api.latest")
+    module.InputImpl = SimpleNamespace(VideoFromFile=lambda path: path)
+    package = ModuleType("comfy_api")
+    package.__path__ = []
+    package.latest = module
+    monkeypatch.setitem(sys.modules, "comfy_api", package)
+    monkeypatch.setitem(sys.modules, "comfy_api.latest", module)
+    av = SimpleNamespace(VideoFrame=SimpleNamespace(from_ndarray=lambda *a, **k: None))
+    vio = SimpleNamespace(av=av)
+    monkeypatch.setitem(sys.modules, "synthetic_package.recavsr.video_io", vio)
+    dynamic = SimpleNamespace(is_dynamic=lambda: True)
+    model = SimpleNamespace(transformer=dynamic, decoder=dynamic, precision="int8")
+    nodes = SimpleNamespace(__package__="synthetic_package")
+
+    class Writer:
+        def __init__(self):
+            self.stream = SimpleNamespace(codec_context=SimpleNamespace(name="hevc_nvenc"))
+
+    class Stream:
+        def step(self):
+            pass
+
+    class Decoder:
+        pass
+
+    nodes.Writer, nodes.VideoStream, nodes.DecoderStream = Writer, Stream, Decoder
+
+    def execute(loaded_model, **kwargs):
+        assert loaded_model is model and kwargs["seed"] == 42
+        nodes.Writer()
+        nodes.VideoStream().step()
+        nodes.DecoderStream()
+        vio.av.VideoFrame.from_ndarray(np.zeros((960, 1280, 3), np.uint8), format="rgb24")
+        path = root / f"{0 if reuse else len(calls)}.mp4"
+        path.write_bytes(b"synthetic")
+        calls.append(kwargs)
+        return SimpleNamespace(result=[SimpleNamespace(get_stream_source=lambda: str(path))])
+
+    loads = []
+
+    def load(*args):
+        loads.append(args)
+        return SimpleNamespace(result=[model])
+
+    nodes.ReCaVSRLoader = SimpleNamespace(execute=load)
+    nodes.ReCaVSRUpscale = SimpleNamespace(execute=execute)
+
+    def fixture(av, np, path, frames):
+        path.write_bytes(b"fixture")
+        return parity_report("fixture")["input"]
+
+    monkeypatch.setattr(iv, "make_fixture", fixture)
+    monkeypatch.setattr(iv, "inspect_output", lambda *a: parity_report("fixture")["warmup"]["media"])
+    args = (nodes, SimpleNamespace(inference_mode=nullcontext), av, np, tmp_path,
+            SimpleNamespace(get_temp_directory=lambda: str(root.parent)), cap, 1)
+    if reuse:
+        with pytest.raises(RuntimeError, match="reused node output"):
+            iv.run_parity(*args)
+        assert len(calls) == 2
+    else:
+        result = iv.run_parity(*args)
+        assert len(calls) == 3 and len(loads) == 1
+        assert len(result["repetitions"]) == 2
+        assert "capture" not in result["warmup"]
+        assert cap.compare_captures(*(x["capture"] for x in result["repetitions"]))["exact"]
+    assert (nodes.Writer, nodes.VideoStream, nodes.DecoderStream) == (Writer, Stream, Decoder)
+    assert vio.av is av
