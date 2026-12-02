@@ -136,3 +136,256 @@ def test_post_step_sync_must_precede_submission():
     run["events"]["first_post_step_sync"] = 4
     with pytest.raises(RuntimeError, match="timing boundaries"):
         bm.validate_timing(run)
+
+
+@pytest.mark.parametrize("case_name,variant", [
+    ("short", "baseline"), ("lower", "candidate"), ("lower-parity", "candidate"),
+])
+def test_run_case_capture_selection(tmp_path, monkeypatch, case_name, variant):
+    """Exercise the real adapter and capture proxy, not just fabricated reports."""
+    from contextlib import contextmanager, nullcontext
+    import hashlib
+    import sys
+    from types import ModuleType, SimpleNamespace as NS
+
+    import numpy as np
+
+    key = "lower" if case_name == "lower-parity" else case_name
+    source = tmp_path/"synthetic.bin"
+    source.write_bytes(b"synthetic benchmark source")
+    # Keep the real frame counts/role plans, but tiny controlled RGB8 geometry.
+    c = dict(bm.WORKLOADS[key], name=case_name, width=2, height=2,
+             path=str(source), sha256=iv.sha_file(source), start=0,
+             duration=1 if case_name == "short" else 0)
+    job = next(j for j in bm.plan(case_name, iv.REVISIONS) if j["variant"] == variant)
+    expected_roles = job["roles"]
+    root = tmp_path/"temp"/"recavsr"
+    root.mkdir(parents=True)
+    audio = (np.zeros((2, 48000), dtype=np.float32), 48000) if c["audio"] else None
+    identity = dict(audio=dict(rate=48000, channels=2, samples=48000) if audio is not None else None)
+    lifecycle, constructed, attached, encodes, syncs, loads = [], [], [], [], [], []
+
+    api = ModuleType("comfy_api")
+    api.__path__ = []
+    latest = ModuleType("comfy_api.latest")
+    latest.InputImpl = NS(VideoFromFile=lambda path, **kwargs: NS(path=path, **kwargs))
+    api.latest = latest
+    monkeypatch.setitem(sys.modules, "comfy_api", api)
+    monkeypatch.setitem(sys.modules, "comfy_api.latest", latest)
+    comfy = ModuleType("comfy")
+    comfy.__path__ = []
+    management = ModuleType("comfy.model_management")
+    original_cancel = lambda: None
+    management.throw_exception_if_processing_interrupted = original_cancel
+    comfy.model_management = management
+    monkeypatch.setitem(sys.modules, "comfy", comfy)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", management)
+
+    def encode(array, *, format):
+        assert format == "rgb24"
+        encodes.append(array.shape)
+        return array
+
+    av = NS(VideoFrame=NS(from_ndarray=encode))
+    vio = NS(av=av)
+    monkeypatch.setitem(sys.modules, "benchmark_fake.recavsr.video_io", vio)
+    original_capture, original_observe = cap.RGB8Capture, cap.observe_writer
+
+    def capture_factory(*args, **kwargs):
+        constructed.append(args)
+        return original_capture(*args, **kwargs)
+
+    @contextmanager
+    def observe(module, capture):
+        attached.append(capture)
+        with original_observe(module, capture):
+            yield
+
+    capture_api = NS(RGB8Capture=capture_factory, observe_writer=observe)
+    dynamic = NS(is_dynamic=lambda: True)
+    model = NS(transformer=dynamic, decoder=dynamic, precision="int8")
+    nodes = NS(__package__="benchmark_fake")
+
+    class Writer:
+        def __init__(self, path):
+            self.path = path
+            self.audio = audio
+            self.stream = NS(codec_context=NS(name="hevc_nvenc"))
+
+        def put(self, frames):
+            for frame in frames:
+                assert vio.av.VideoFrame.from_ndarray(frame, format="rgb24") is frame
+
+        def finish(self):
+            self.path.write_bytes(b"controlled output")
+
+        def close(self):
+            self.path.write_bytes(b"controlled output")
+
+    class Stream:
+        def step(self, lq):
+            return lq
+
+    class Decoder:
+        pass
+
+    def prepare(frames, start, valid, block, size, device):
+        return valid
+
+    def synchronize(*args, **kwargs):
+        syncs.append(1)
+
+    cuda = NS(synchronize=synchronize, reset_peak_memory_stats=lambda: None,
+              memory_allocated=lambda: 1, memory_reserved=lambda: 2,
+              max_memory_allocated=lambda: 3, max_memory_reserved=lambda: 4)
+    torch = NS(cuda=cuda, inference_mode=nullcontext)
+    nodes.Writer, nodes.VideoStream, nodes.DecoderStream = Writer, Stream, Decoder
+    nodes.prepare_block = prepare
+
+    def loader(*args):
+        loads.append(args)
+        return NS(result=[model])
+
+    def execute(loaded_model, **kwargs):
+        assert loaded_model is model
+        assert kwargs["seed"] == 42 and kwargs["decoder"] == "flashdecoder"
+        assert kwargs["color_fix"] == "none" and kwargs["encoder"] == "auto"
+        role = expected_roles[len(lifecycle)]
+        lifecycle.append(("execute", role))
+        assert (vio.av is not av) == (role == "captured")
+        count = 60 if role == "warmup" else c["frames"]
+        assert kwargs["video"].duration == (bm.warm_case(c)["duration"] if role == "warmup" else c["duration"])
+        path = root/f"{role}.mp4"
+        writer, stream = nodes.Writer(path), nodes.VideoStream()
+        nodes.DecoderStream()
+        cuda.synchronize()
+        remaining = count
+        while remaining:
+            block = 21 if remaining == count else 8
+            valid = min(remaining, block)
+            batch = np.zeros((valid, 8, 8, 3), dtype=np.uint8)
+            lq = nodes.prepare_block(batch, 0, valid, block, (8, 8), None)
+            stream.step(lq)
+            cuda.synchronize()
+            writer.put(batch)
+            cuda.synchronize()
+            remaining -= valid
+        if variant == "baseline":
+            writer.close()
+        else:
+            writer.finish()
+        return NS(result=[NS(get_stream_source=lambda: str(path))])
+
+    nodes.ReCaVSRLoader = NS(execute=loader)
+    nodes.ReCaVSRUpscale = NS(execute=execute)
+
+    def inspect(av_module, np_module, path, config, source_identity):
+        assert vio.av is av and cuda.synchronize is synchronize
+        assert source_identity == identity
+        lifecycle.append(("inspect", Path(path).stem))
+        return dict(frames=config["frames"])
+
+    matrix = NS(read_source=lambda *a: (identity, [], audio), inspect_media=inspect)
+    result = bm.run_case(iv, matrix, capture_api, nodes, torch, av, np,
+                         NS(get_temp_directory=lambda: str(root.parent)),
+                         dict(case=c, job=job), tmp_path)
+    captured = case_name == "lower-parity"
+    assert constructed == ([(8, 8, c["frames"])] if captured else [])
+    assert len(attached) == int(captured)
+    assert [run["role"] for run in result["runs"]] == expected_roles
+    assert ["capture" in run for run in result["runs"]] == [captured]*len(expected_roles)
+    assert lifecycle == ([("execute", role) for role in expected_roles]
+                         + [("inspect", role) for role in expected_roles])
+    counts = [60 if role == "warmup" else c["frames"] for role in expected_roles]
+    assert len(encodes) == sum(counts)
+    assert len(syncs) == sum(1+2*bm.expected_steps(n) for n in counts)
+    assert len(loads) == 1
+    if captured:
+        expected_frame = hashlib.sha256(
+            np.zeros((8, 8, 3), dtype=np.uint8).tobytes()).hexdigest()
+        assert result["runs"][0]["capture"]["frame_sha256"] == [expected_frame]*c["frames"]
+    assert (nodes.Writer, nodes.VideoStream, nodes.DecoderStream, nodes.prepare_block) == (
+        Writer, Stream, Decoder, prepare)
+    assert vio.av is av and cuda.synchronize is synchronize
+    assert management.throw_exception_if_processing_interrupted is original_cancel
+
+
+@pytest.mark.parametrize("outcome", ["success", "failed", "thermal_stop"])
+def test_controller_persists_child_gate(tmp_path, monkeypatch, outcome):
+    """Real controller, telemetry aggregation and JSON; stub external execution only."""
+    from types import SimpleNamespace as NS
+
+    source = tmp_path/"synthetic.bin"
+    source.write_bytes(b"synthetic benchmark source")
+    media = tmp_path/"media.json"
+    media.write_text(json.dumps({"short": dict(path=str(source), sha256=iv.sha_file(source),
+                                               start=0, duration=1)}), encoding="utf-8")
+    c = bm.load_case("short", media)
+    jobs, reports = children(c)
+    config = dict(comfyui=str(tmp_path), comfyui_revision="a"*40, scratch=str(tmp_path/"scratch"),
+                  python="stub", timeout_seconds=120, gpu_uuid="stub")
+    monkeypatch.setattr(bm, "sys", NS(platform="win32"))
+    monkeypatch.setattr(iv, "load_manifest", lambda _: config)
+    monkeypatch.setattr(iv, "verify_revision", lambda *a: None)
+    monkeypatch.setattr(bm.shutil, "disk_usage", lambda _: NS(free=12*1024**3))
+    snapshots, calls = [], []
+
+    def snapshot(revision, directory):
+        snapshots.append(revision)
+        directory.mkdir()
+        return {}
+
+    monkeypatch.setattr(iv, "snapshot", snapshot)
+
+    def supervise(command, *, cwd, **kwargs):
+        spec = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+        variant = spec["variant"]
+        calls.append(variant)
+        report = reports[0 if variant == "baseline" else 1]
+        report["hashes"] = {key: spec[key] for key in (
+            "benchmark_sha256", "telemetry_sha256", "matrix_sha256", "capture_sha256", "runner_sha256")}
+        for i, run in enumerate(report["benchmark"]["runs"]):
+            run.update(start=1+12*i, end=11+12*i)
+        # Even with otherwise complete evidence, an unsuccessful supervisor
+        # status must stop the controller before launching the next revision.
+        if variant == "baseline" and outcome != "success":
+            report["status"] = "failed"
+            report["supervision"] = dict(
+                stop_reason="immediate_temperature" if outcome == "thermal_stop" else None,
+                returncode=0 if outcome == "thermal_stop" else 1, forced=False)
+            if outcome == "thermal_stop":
+                report["child"] = {"status": "passed"}
+        template = trace()[0]
+        rows = [dict(template, t=i/2) for i in range(100)]
+        (Path(cwd)/"telemetry.jsonl").write_text(
+            "".join(json.dumps(row)+"\n" for row in rows), encoding="utf-8")
+        return report
+
+    telemetry = NS(GpuSampler=lambda uuid: object(), supervise=supervise)
+    original_load = iv.load_helper
+    monkeypatch.setattr(iv, "load_helper", lambda path, *args:
+                        telemetry if path == iv.TELEMETRY_PATH else original_load(path, *args))
+    args = NS(manifest="stub", benchmark_media=media, case="short", dry_run=False)
+    code = bm.controller(iv, args)
+    path, = Path(config["scratch"]).glob("stage1d-benchmark-*/summary.json")
+    result = json.loads(path.read_text(encoding="utf-8"))
+    success = outcome == "success"
+    assert code == (0 if success else 1)
+    assert result["status"] == ("passed" if success else "failed")
+    assert calls == (["baseline", "candidate"] if success else ["baseline"])
+    assert snapshots == [job["revision"] for job in jobs[:len(calls)]]
+    assert len(result["children"]) == len(calls)
+    if success:
+        assert result["comparison"]["status"] == "measured"
+        assert "error" not in result
+        assert all(run["telemetry"]["samples"] > 1 for child in result["children"]
+                   for run in child["benchmark"]["runs"])
+    else:
+        assert "benchmark child stopped/failed" in result["error"]
+        assert "comparison" not in result
+        child = result["children"][0]
+        assert child["status"] == "failed"
+        assert child["supervision"]["stop_reason"] == (
+            "immediate_temperature" if outcome == "thermal_stop" else None)
+        if outcome == "thermal_stop":
+            assert child["child"]["status"] == "passed"
