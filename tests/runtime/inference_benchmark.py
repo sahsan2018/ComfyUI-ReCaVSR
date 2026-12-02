@@ -96,6 +96,7 @@ def run_case(iv, matrix, cap, nodes, torch, av, np, folders, spec, directory):
 
     original_writer, original_stream, original_decoder = nodes.Writer, nodes.VideoStream, nodes.DecoderStream
     original_prepare = nodes.prepare_block
+    original_sync = torch.cuda.synchronize
     original_cancel = management.throw_exception_if_processing_interrupted
     vio = sys.modules[nodes.__package__+".recavsr.video_io"]
     def cancel():
@@ -181,12 +182,19 @@ def run_case(iv, matrix, cap, nodes, torch, av, np, folders, spec, directory):
                 activity["prepared"] += valid
                 return original_prepare(frames, start, valid, block, size, device)
 
+            def observed_sync(*args, **kwargs):
+                result = original_sync(*args, **kwargs)
+                if "first_step_return" in times:
+                    once("first_post_step_sync")
+                return result
+
             video = InputImpl.VideoFromFile(str(path), start_time=config["start"], duration=config["duration"])
             torch.cuda.reset_peak_memory_stats()
             before = allocator(torch)
             with ExitStack() as stack:
                 for attr, obj in (("Writer", Writer), ("VideoStream", Stream), ("DecoderStream", Decoder), ("prepare_block", prepare)):
                     stack.enter_context(patch.object(nodes, attr, obj))
+                stack.enter_context(patch.object(torch.cuda, "synchronize", observed_sync))
                 stack.enter_context(cap.observe_writer(vio, capture) if capture else nullcontext())
                 mark("upscale_start", role)
                 start = time.perf_counter()
@@ -225,7 +233,7 @@ def validate_timing(run):
     sec = run["seconds"]
     require(math.isfinite(sec) and sec > 0 and abs((run["end"]-run["start"])-sec) < 1e-6,
             "invalid upscale duration")
-    names = ("first_step_enter", "first_step_return", "first_submit_enter", "first_submit_return",
+    names = ("first_step_enter", "first_step_return", "first_post_step_sync", "first_submit_enter", "first_submit_return",
              "last_submit_return", "finalize_enter", "finalize_return")
     values = [run["events"][n] for n in names]
     require(all(math.isfinite(x) for x in values) and 0 <= values[0] and values == sorted(values)

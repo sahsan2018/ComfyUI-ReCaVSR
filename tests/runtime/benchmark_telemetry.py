@@ -227,6 +227,9 @@ def supervise(command, *, env, cwd, timeout, gpu, memory_factory=WindowsMemory):
             raise
         finally:
             proc.wait()
+    # A child that exits between polls after the deadline is still a failure.
+    if reason is None and time.perf_counter()-started >= timeout:
+        reason = "deadline"
     child = read_report(report_path)
     evidence = dict(initial_gpu=initial, samples=samples, stop_reason=reason, forced=forced,
                     returncode=proc.returncode)

@@ -73,8 +73,8 @@ def test_incomplete_telemetry(change):
 
 def record(role,c,seconds=10,temp=60,digest="a"):
     n = 60 if role == "warmup" else c["frames"]
-    events = dict(zip(("first_step_enter","first_step_return","first_submit_enter","first_submit_return",
-                       "last_submit_return","finalize_enter","finalize_return"),[1,2,3,4,5,6,7]))
+    events = dict(zip(("first_step_enter","first_step_return","first_post_step_sync","first_submit_enter",
+                       "first_submit_return","last_submit_return","finalize_enter","finalize_return"),[1,2,2.5,3,4,5,6,7]))
     result = dict(role=role,start=0,end=seconds,seconds=seconds,frames=n,events=events,
                   activity=dict(encoder=["hevc_nvenc"],prepared=n,submitted=n,steps=bm.expected_steps(n)),
                   media=dict(frames=n,width=c["width"]*4,height=c["height"]*4,fps=c["fps"],codec="hevc"),
@@ -128,4 +128,11 @@ def test_bad_timing():
     run = record("cold",c)
     run["events"]["first_step_return"] = 0
     with pytest.raises(RuntimeError,match="timing boundaries"):
+        bm.validate_timing(run)
+
+
+def test_post_step_sync_must_precede_submission():
+    run = record("cold", dict(bm.WORKLOADS["short"]))
+    run["events"]["first_post_step_sync"] = 4
+    with pytest.raises(RuntimeError, match="timing boundaries"):
         bm.validate_timing(run)
