@@ -26,6 +26,7 @@ from fractions import Fraction
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = Path(__file__).resolve()
 CAPTURE_PATH = RUNNER.with_name("inference_capture.py")
+MATRIX_PATH = RUNNER.with_name("inference_matrix.py")
 PARITY_FRAMES = (1, 30)
 PARITY_REPEATS = 2
 REVISIONS = {
@@ -535,6 +536,15 @@ def evaluate_parity(capture_module, baseline, candidate, frames, *, raw=False):
     return dict(frames=frames, status=status, comparisons=comparisons)
 
 
+def load_matrix_module(expected_hash):
+    require(sha_file(MATRIX_PATH) == expected_hash, "matrix helper changed")
+    spec = importlib.util.spec_from_file_location("_recavsr_inference_matrix", MATRIX_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    require(Path(module.__file__).resolve() == MATRIX_PATH, "wrong matrix helper")
+    return module
+
+
 def native_child(spec_path):
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     directory = Path(spec_path).resolve().parent
@@ -558,6 +568,15 @@ def native_child(spec_path):
             report["parity"] = run_parity(nodes, torch, av, np, directory, folders,
                                           capture_module, spec["frames"], spec["raw"])
             require(sha_file(CAPTURE_PATH) == spec["capture_sha256"], "capture helper changed")
+        elif spec["mode"] == "matrix":
+            matrix = load_matrix_module(spec["matrix_sha256"])
+            cap = load_capture_module(spec["capture_sha256"])
+            report["job"] = spec["job"]
+            report["hashes"] = {key: spec[key] for key in ("matrix_sha256", "capture_sha256", "runner_sha256")}
+            report["matrix"] = matrix.execute_case(sys.modules[__name__], cap, nodes, torch, av, np,
+                                                   folders, config, spec["case"], spec["job"], directory, spec["raw"])
+            require(sha_file(MATRIX_PATH) == spec["matrix_sha256"] and sha_file(CAPTURE_PATH) == spec["capture_sha256"],
+                    "matrix or capture helper changed")
         verify_imports(spec["source"], spec["source_hashes"])
         verify_snapshot(spec["source"], spec["source_hashes"])
         report["status"] = "passed"
@@ -651,9 +670,18 @@ def main():
     parity.add_argument("--dry-run", action="store_true")
     parity.add_argument("--frames", type=int, choices=PARITY_FRAMES)
     parity.add_argument("--raw", action="store_true", help="retain local RGB8 and compute error metrics")
+    matrix = sub.add_parser("matrix")
+    matrix.add_argument("--manifest", required=True, type=Path)
+    matrix.add_argument("--case", required=True)
+    matrix.add_argument("--local-media", type=Path)
+    matrix.add_argument("--vae-sha256")
+    matrix.add_argument("--raw", action="store_true")
+    matrix.add_argument("--dry-run", action="store_true")
     child = sub.add_parser("_child")
     child.add_argument("spec", type=Path)
     args = parser.parse_args()
+    if args.mode == "matrix":
+        return load_matrix_module(sha_file(MATRIX_PATH)).controller(sys.modules[__name__], args)
     return native_child(args.spec) if args.mode == "_child" else controller(args)
 
 

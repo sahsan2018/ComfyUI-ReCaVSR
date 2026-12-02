@@ -455,3 +455,9 @@ def test_controller_enforces_parity_gate(manifest, monkeypatch, baseline, candid
         assert "error" not in summary
     else:
         assert "numerical comparison requires review" in summary["error"]
+
+
+def test_matrix_helper_identity():
+    assert iv.load_matrix_module(iv.sha_file(iv.MATRIX_PATH)).CASES
+    with pytest.raises(RuntimeError, match="matrix helper changed"):
+        iv.load_matrix_module("0" * 64)
