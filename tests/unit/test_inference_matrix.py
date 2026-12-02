@@ -208,3 +208,41 @@ def test_matrix_controller_enforces_gate(tmp_path, monkeypatch, mismatch):
     result = json.loads(path.read_text(encoding="utf-8"))
     assert result["status"] == ("failed" if mismatch else "passed")
     assert result["comparison"]["status"] == ("mismatch" if mismatch else "exact")
+
+
+def test_encoded_media_fractional_fps_and_aac(tmp_path):
+    """Actual CPU HEVC/AAC mux/decode, mirroring the Writer's audio submission."""
+    c = dict(mx.CASES["components-30"], width=16, height=16)
+    fps = mx.Fraction(c["fps"])
+    path = tmp_path/"encoded.mp4"
+    audio = mx.waveform(np, 48048)
+    with av.open(str(path), "w") as out:
+        video = out.add_stream("libx265", rate=fps,
+                               options={"preset": "ultrafast", "x265-params": "pools=none:frame-threads=1:log-level=error"})
+        video.width, video.height, video.pix_fmt = 64, 64, "yuv420p"
+        audio_stream = out.add_stream("aac", rate=48000, layout="stereo")
+        for i in range(c["frames"]):
+            rgb = np.full((64, 64, 3), i*3, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+            frame.pts, frame.time_base = i, 1/fps
+            out.mux(video.encode(frame))
+        out.mux(video.encode())
+        frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(audio), format="fltp", layout="stereo")
+        frame.sample_rate = 48000
+        out.mux(audio_stream.encode(frame))
+        out.mux(audio_stream.encode())
+    source = dict(audio=mx.audio_identity(np, (audio, 48000)))
+    result = mx.inspect_media(av, np, path, c, source)
+    assert result["frames"] == 30 and result["fps"] == "30000/1001"
+    assert result["audio"]["codec"] == "aac"
+    assert result["audio"]["rate"] == 48000 and result["audio"]["channels"] == 2
+    assert abs(result["audio"]["samples"]-48048) <= 1024
+    assert abs(mx.Fraction(result["audio"]["av_skew"])) <= mx.Fraction(1025, 48000)
+    assert result["audio"]["start"] == "0"
+    bad_audio = dict(audio=dict(source["audio"], samples=24000))
+    with pytest.raises(RuntimeError, match="audio duration"):
+        mx.inspect_media(av, np, path, c, bad_audio)
+    with pytest.raises(RuntimeError, match="stream inventory"):
+        mx.inspect_media(av, np, path, dict(c, audio=False), source)
+    with pytest.raises(RuntimeError, match="codec/FPS"):
+        mx.inspect_media(av, np, path, dict(c, fps="30"), source)
