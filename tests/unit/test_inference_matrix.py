@@ -232,6 +232,14 @@ def test_encoded_media_fractional_fps_and_aac(tmp_path):
         out.mux(audio_stream.encode(frame))
         out.mux(audio_stream.encode())
     source = dict(audio=mx.audio_identity(np, (audio, 48000)))
+    with av.open(str(path)) as inp:
+        stream = inp.streams.audio[0]
+        print("Synthetic AAC timeline:", stream.start_time, stream.duration, stream.time_base)
+        packets = [(p.pts, p.duration) for p in inp.demux(stream) if p.size]
+        print("Synthetic AAC packets:", packets[:3], packets[-3:], len(packets))
+    with av.open(str(path)) as inp:
+        frames = [(f.pts, f.samples) for f in inp.decode(audio=0)]
+        print("Synthetic AAC decode:", frames[:3], frames[-3:], sum(n for _, n in frames))
     result = mx.inspect_media(av, np, path, c, source)
     assert result["frames"] == 30 and result["fps"] == "30000/1001"
     assert result["audio"]["codec"] == "aac"
