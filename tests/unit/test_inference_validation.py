@@ -387,3 +387,71 @@ def test_repeated_native_adapter_with_controlled_nodes(tmp_path, monkeypatch, re
         assert cap.compare_captures(*(x["capture"] for x in result["repetitions"]))["exact"]
     assert (nodes.Writer, nodes.VideoStream, nodes.DecoderStream) == (Writer, Stream, Decoder)
     assert vio.av is av
+
+
+@pytest.mark.parametrize("baseline,candidate,status", [
+    (("a", "a"), ("a", "a"), "exact"),
+    (("a", "b"), ("a", "a"), "baseline_unstable"),
+    (("a", "a"), ("a", "b"), "candidate_unstable"),
+    (("a", "a"), ("b", "b"), "mismatch"),
+])
+def test_controller_enforces_parity_gate(manifest, monkeypatch, baseline, candidate, status):
+    """Real controller, comparison and persisted summary; only external work is stubbed."""
+    path, config = manifest
+    monkeypatch.setattr(iv, "verify_revision", lambda *args: None)
+    monkeypatch.setattr(iv.shutil, "disk_usage", lambda _: SimpleNamespace(free=3 * 1024**3))
+
+    def snapshot(revision, directory):
+        directory.mkdir()
+        return {}
+
+    monkeypatch.setattr(iv, "snapshot", snapshot)
+    calls = []
+
+    def child(command, *, cwd, **kwargs):
+        spec = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+        variant, frames = spec["variant"], spec["frames"]
+        calls.append((frames, variant))
+        digests = (baseline if variant == "baseline" else candidate) if frames == 1 else ("c", "c")
+        result = parity_report(Path(cwd).name, digests)
+        if frames == 30:
+            # Valid, stable controlled evidence for the subsequent workload.
+            # It must be reached only after the first comparison passes.
+            result["input"].update(frames=frames,
+                                   frame_sha256=[f"{i:064x}" for i in range(frames)],
+                                   pts=[str(iv.Fraction(i, iv.FPS)) for i in range(frames)])
+            for run in [result["warmup"], *result["repetitions"]]:
+                run["media"]["frames"] = frames
+                run["activity"]["steps"] = 3
+                if "capture" in run:
+                    capture = run["capture"]
+                    capture["frames"] = frames
+                    capture["frame_sha256"] *= frames
+        return dict(status="passed", variant=variant, revision=spec["revision"],
+                    capture_sha256=spec["capture_sha256"], parity=result)
+
+    monkeypatch.setattr(iv, "run_child", child)
+    code = iv.controller(SimpleNamespace(manifest=path, mode="parity",
+                                         frames=None, dry_run=False, raw=False))
+    summaries = list(Path(config["scratch"]).glob("stage1d-*/summary.json"))
+    assert len(summaries) == 1
+    summary = json.loads(summaries[0].read_text(encoding="utf-8"))
+    exact = status == "exact"
+    assert code == (0 if exact else 1)
+    assert summary["status"] == ("passed" if exact else "failed")
+    assert calls == ([(1, "baseline"), (1, "candidate"),
+                      (30, "baseline"), (30, "candidate")] if exact else
+                     [(1, "baseline"), (1, "candidate")])
+    assert len(summary["children"]) == len(calls)
+    assert all(entry["result"]["status"] == "passed" for entry in summary["children"])
+    assert [(c["frames"], c["status"]) for c in summary["comparisons"]] == (
+        [(1, "exact"), (30, "exact")] if exact else [(1, status)])
+    comparisons = summary["comparisons"][0]["comparisons"]
+    assert comparisons["baseline_repeatability"]["exact"] == (baseline[0] == baseline[1])
+    assert comparisons["candidate_repeatability"]["exact"] == (candidate[0] == candidate[1])
+    assert comparisons["matched_repeat_1"]["exact"] == (baseline[0] == candidate[0])
+    assert comparisons["matched_repeat_2"]["exact"] == (baseline[1] == candidate[1])
+    if exact:
+        assert "error" not in summary
+    else:
+        assert "numerical comparison requires review" in summary["error"]
