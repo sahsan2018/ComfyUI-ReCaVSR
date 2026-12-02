@@ -237,7 +237,10 @@ def inspect_media(av, np, path, c, source):
             nominal = Fraction(expected["samples"], rate)
             tolerance = Fraction(1024, rate)+a.time_base
             require(abs(a.start_time*a.time_base) <= a.time_base, "wrong audio start")
-            require(abs(duration-nominal) <= tolerance, "wrong audio duration")
+            # The existing Writer submits PCM without explicit PTS. AAC may expose
+            # one priming frame in the MP4 presentation timeline. Do not permit
+            # losing a full frame of source audio under that allowance.
+            require(-a.time_base <= duration-nominal <= tolerance, "wrong audio duration")
             digest = hashlib.sha256()
             samples = 0
             for frame in container.decode(a):
@@ -248,13 +251,20 @@ def inspect_media(av, np, path, c, source):
                 require(frame.samples > 0 and np.isfinite(array).all(), "invalid decoded PCM")
                 digest.update(np.asarray(array, dtype="<f4", order="C").tobytes())
                 samples += frame.samples
-            require(abs(samples-expected["samples"]) <= 1024, "wrong decoded audio count")
+            # Decoders can emit a complete final AAC frame even when the MP4
+            # final packet has a shorter presentation duration. Bound this tail
+            # separately from encoder priming in the presentation timeline.
+            decoded_tail = Fraction(samples, rate)-duration
+            require(-a.time_base <= decoded_tail < tolerance, "wrong decoded audio count")
             skew = duration-Fraction(count, 1)/fps
             if not c["local"]:
                 require(abs(skew) <= tolerance+Fraction(1, rate), "synthetic A/V skew")
             info["audio"] = dict(codec="aac", rate=rate, channels=channels, samples=samples,
                                  duration=str(duration), start=str(a.start_time*a.time_base),
                                  av_skew=str(skew), source_skew=str(nominal-Fraction(count, 1)/fps),
+                                 presentation_samples=str(duration*rate),
+                                 presentation_excess_samples=str((duration-nominal)*rate),
+                                 decoded_tail_samples=str(decoded_tail*rate),
                                  pcm_sha256=digest.hexdigest())
     return info
 

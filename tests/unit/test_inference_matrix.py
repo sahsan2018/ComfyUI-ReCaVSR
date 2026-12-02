@@ -232,19 +232,25 @@ def test_encoded_media_fractional_fps_and_aac(tmp_path):
         out.mux(audio_stream.encode(frame))
         out.mux(audio_stream.encode())
     source = dict(audio=mx.audio_identity(np, (audio, 48000)))
+    # Independently observed on both pinned hosted PyAV 16.0.1 platforms:
+    # Writer-style PCM submission without PTS retains 1024 priming samples;
+    # MP4 shortens the final packet to 944, but decoder emits all 1024.
     with av.open(str(path)) as inp:
         stream = inp.streams.audio[0]
-        print("Synthetic AAC timeline:", stream.start_time, stream.duration, stream.time_base)
         packets = [(p.pts, p.duration) for p in inp.demux(stream) if p.size]
-        print("Synthetic AAC packets:", packets[:3], packets[-3:], len(packets))
+        assert stream.start_time == 0 and stream.duration*stream.time_base*48000 == 49072
+        assert packets == [(i*1024, 1024 if i < 47 else 944) for i in range(48)]
     with av.open(str(path)) as inp:
         frames = [(f.pts, f.samples) for f in inp.decode(audio=0)]
-        print("Synthetic AAC decode:", frames[:3], frames[-3:], sum(n for _, n in frames))
+        assert frames == [(i*1024, 1024) for i in range(48)]
     result = mx.inspect_media(av, np, path, c, source)
     assert result["frames"] == 30 and result["fps"] == "30000/1001"
     assert result["audio"]["codec"] == "aac"
     assert result["audio"]["rate"] == 48000 and result["audio"]["channels"] == 2
-    assert abs(result["audio"]["samples"]-48048) <= 1024
+    assert result["audio"]["samples"] == 49152
+    assert result["audio"]["presentation_samples"] == "49072"
+    assert result["audio"]["presentation_excess_samples"] == "1024"
+    assert result["audio"]["decoded_tail_samples"] == "80"
     assert abs(mx.Fraction(result["audio"]["av_skew"])) <= mx.Fraction(1025, 48000)
     assert result["audio"]["start"] == "0"
     bad_audio = dict(audio=dict(source["audio"], samples=24000))
