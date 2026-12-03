@@ -703,6 +703,8 @@ def main():
     bench.add_argument("--manifest", required=True, type=Path)
     bench.add_argument("--benchmark-media", required=True, type=Path)
     bench.add_argument("--case", required=True, choices=("short", "lower", "upper", "upper-prefix", "lower-parity"))
+    bench.add_argument("--start-temperature-c", type=float,
+                       help="stricter child-start ceiling (at most 65 C); match first child within 2 C")
     bench.add_argument("--dry-run", action="store_true")
     child = sub.add_parser("_child")
     child.add_argument("spec", type=Path)

@@ -16,6 +16,7 @@ INTERVAL = 0.5
 COOL_TARGET = 65
 COOL_TIMEOUT = 300
 START_DELTA = 5
+CHILD_START_DELTA = 2
 HOT = 85
 HOT_SECONDS = 30
 STOP = 88
@@ -150,16 +151,37 @@ class ThermalPolicy:
         return None
 
 
-def cool_start(gpu):
+def validate_start_policy(target, reference=None):
+    require(type(target) in (int, float) and math.isfinite(target)
+            and 0 < target <= COOL_TARGET, "start temperature must be above 0 and at most 65 C")
+    if reference is not None:
+        require(type(reference) in (int, float) and math.isfinite(reference)
+                and 0 <= reference <= target, "invalid reference start temperature")
+
+
+def start_matches(sample, target, reference=None):
+    validate_start_policy(target, reference)
+    temp = sample["temperature_c"]
+    require(type(temp) in (int, float) and math.isfinite(temp) and temp >= 0,
+            "temperature unavailable")
+    require(temp < STOP, "GPU already at stop temperature")
+    require(not any(sample.get(k) is True for k in OPTIONAL_FIELDS), "GPU thermal throttling")
+    return temp <= target and (reference is None or abs(temp-reference) <= CHILD_START_DELTA)
+
+
+def cool_start(gpu, *, target=COOL_TARGET, reference=None):
+    """Passive cooldown only, with an optional two-sided match to the first child."""
+    validate_start_policy(target, reference)
     deadline = time.perf_counter()+COOL_TIMEOUT
     while True:
-        sample = gpu()
-        require(sample["temperature_c"] < STOP, "GPU already at stop temperature")
-        require(not any(sample.get(k) is True for k in OPTIONAL_FIELDS), "GPU thermal throttling")
-        if sample["temperature_c"] <= COOL_TARGET:
-            return sample
         require(time.perf_counter() < deadline, "cooldown deadline exceeded")
-        time.sleep(2)
+        sample = gpu()
+        matched = start_matches(sample, target, reference)
+        remaining = deadline-time.perf_counter()
+        require(remaining > 0, "cooldown deadline exceeded")
+        if matched:
+            return sample
+        time.sleep(min(2, remaining))
 
 
 def request_stop(path, reason):
@@ -174,10 +196,11 @@ def read_report(path):
         return {}
 
 
-def supervise(command, *, env, cwd, timeout, gpu, memory_factory=WindowsMemory):
+def supervise(command, *, env, cwd, timeout, gpu, memory_factory=WindowsMemory,
+              start_temperature_c=COOL_TARGET, reference_temperature_c=None):
     """Sample external process; always reap child, retain failure reason and logs."""
     directory = Path(cwd)
-    initial = cool_start(gpu)
+    initial = cool_start(gpu, target=start_temperature_c, reference=reference_temperature_c)
     stop_path = directory/"stop.request"
     report_path = directory/"report.json"
     policy = ThermalPolicy()
@@ -232,7 +255,8 @@ def supervise(command, *, env, cwd, timeout, gpu, memory_factory=WindowsMemory):
         reason = "deadline"
     child = read_report(report_path)
     evidence = dict(initial_gpu=initial, samples=samples, stop_reason=reason, forced=forced,
-                    returncode=proc.returncode)
+                    returncode=proc.returncode, start_temperature_c=start_temperature_c,
+                    reference_temperature_c=reference_temperature_c)
     if reason is not None or proc.returncode or child.get("status") != "passed" or not samples:
         return dict(status="failed", supervision=evidence, child=child)
     return dict(child, supervision=evidence)

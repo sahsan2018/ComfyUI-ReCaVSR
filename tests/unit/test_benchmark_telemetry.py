@@ -117,3 +117,86 @@ def test_supervisor_classifies_real_child(tmp_path, monkeypatch, stop):
             "immediate_temperature" if stop == "thermal" else "monitoring_failure")
         assert (tmp_path/"stop.request").exists()
         assert not result["supervision"]["forced"]
+
+
+@pytest.mark.parametrize("reference,temperatures,expected", [
+    (None, [65, 51, 50], 50),
+    (49, [55, 51, 50], 50),
+    (48, [51, 50], 50),
+    (50, [47, 48], 48),
+])
+def test_matched_cooldown(monkeypatch, reference, temperatures, expected):
+    samples = iter(temperatures)
+    sleeps = []
+    monkeypatch.setattr(tm.time, "sleep", sleeps.append)
+    result = tm.cool_start(lambda: sample(next(samples)), target=50, reference=reference)
+    assert result["temperature_c"] == expected
+    assert len(sleeps) == len(temperatures)-1
+
+
+@pytest.mark.parametrize("target,reference", [
+    (66, None), (0, None), (float("nan"), None), (50, 51), (50, float("inf")),
+])
+def test_invalid_cooldown_policy(target, reference):
+    def forbidden():
+        pytest.fail("invalid policy must fail before sampling")
+    with pytest.raises(RuntimeError):
+        tm.cool_start(forbidden, target=target, reference=reference)
+
+
+@pytest.mark.parametrize("temp", [51, 46])
+def test_matched_cooldown_deadline(monkeypatch, temp):
+    clock = [0]
+    monkeypatch.setattr(tm.time, "perf_counter", lambda: clock[0])
+    def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr(tm.time, "sleep", sleep)
+    with pytest.raises(RuntimeError, match="cooldown deadline"):
+        tm.cool_start(lambda: sample(temp), target=50, reference=49)
+    assert clock[0] == tm.COOL_TIMEOUT
+
+
+@pytest.mark.parametrize("gpu_sample,message", [
+    (sample(88), "stop temperature"),
+    (dict(sample(49), **{tm.OPTIONAL_FIELDS[0]: True}), "thermal throttling"),
+])
+def test_strict_cooldown_preserves_safety(gpu_sample, message):
+    with pytest.raises(RuntimeError, match=message):
+        tm.cool_start(lambda: gpu_sample, target=50, reference=49)
+
+
+def test_supervisor_uses_matched_cooldown(tmp_path, monkeypatch):
+    """No child launch until matched, even if already below the default ceiling."""
+    import os
+    import sys
+
+    samples = iter([sample(61), sample(53), sample(50)])
+    calls = []
+    def gpu():
+        row = next(samples, sample(60))
+        calls.append(row["temperature_c"])
+        return row
+    monkeypatch.setattr(tm, "INTERVAL", .02)
+    real_sleep = tm.time.sleep
+    monkeypatch.setattr(tm.time, "sleep", lambda seconds: None if seconds > 1 else real_sleep(seconds))
+
+    class Memory:
+        def __init__(self, pid):
+            assert calls == [61, 53, 50]
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            pass
+        def __call__(self):
+            return dict(working_set_bytes=1, private_bytes=2, available_ram_bytes=3)
+
+    command = [sys.executable, "-c",
+               "import time,pathlib; time.sleep(.2); pathlib.Path('report.json').write_text('{\"status\":\"passed\"}')"]
+    result = tm.supervise(command, env=os.environ.copy(), cwd=tmp_path, timeout=10,
+                          gpu=gpu, memory_factory=Memory, start_temperature_c=50,
+                          reference_temperature_c=49)
+    assert result["status"] == "passed"
+    evidence = result["supervision"]
+    assert evidence["initial_gpu"]["temperature_c"] == 50
+    assert evidence["start_temperature_c"] == 50
+    assert evidence["reference_temperature_c"] == 49

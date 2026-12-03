@@ -310,7 +310,8 @@ def test_run_case_capture_selection(tmp_path, monkeypatch, case_name, variant):
     assert management.throw_exception_if_processing_interrupted is original_cancel
 
 
-@pytest.mark.parametrize("outcome", ["success", "failed", "thermal_stop"])
+@pytest.mark.parametrize("outcome", ["success", "failed", "thermal_stop",
+                                     "matched", "unmatched", "too_hot", "warm_mismatch"])
 def test_controller_persists_child_gate(tmp_path, monkeypatch, outcome):
     """Real controller, telemetry aggregation and JSON; stub external execution only."""
     from types import SimpleNamespace as NS
@@ -328,7 +329,8 @@ def test_controller_persists_child_gate(tmp_path, monkeypatch, outcome):
     monkeypatch.setattr(iv, "load_manifest", lambda _: config)
     monkeypatch.setattr(iv, "verify_revision", lambda *a: None)
     monkeypatch.setattr(bm.shutil, "disk_usage", lambda _: NS(free=12*1024**3))
-    snapshots, calls = [], []
+    snapshots, calls, policies = [], [], []
+    strict = outcome in ("matched", "unmatched", "too_hot", "warm_mismatch")
 
     def snapshot(revision, directory):
         snapshots.append(revision)
@@ -341,38 +343,54 @@ def test_controller_persists_child_gate(tmp_path, monkeypatch, outcome):
         spec = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
         variant = spec["variant"]
         calls.append(variant)
+        policies.append((kwargs["start_temperature_c"], kwargs["reference_temperature_c"]))
         report = reports[0 if variant == "baseline" else 1]
+        initial = 49 if variant == "baseline" else {"unmatched": 46, "too_hot": 51}.get(outcome, 50)
+        report["supervision"] = dict(initial_gpu=dict(temperature_c=initial),
+                                     start_temperature_c=kwargs["start_temperature_c"],
+                                     reference_temperature_c=kwargs["reference_temperature_c"],
+                                     stop_reason=None, returncode=0, forced=False)
         report["hashes"] = {key: spec[key] for key in (
             "benchmark_sha256", "telemetry_sha256", "matrix_sha256", "capture_sha256", "runner_sha256")}
         for i, run in enumerate(report["benchmark"]["runs"]):
             run.update(start=1+12*i, end=11+12*i)
         # Even with otherwise complete evidence, an unsuccessful supervisor
         # status must stop the controller before launching the next revision.
-        if variant == "baseline" and outcome != "success":
+        if variant == "baseline" and outcome in ("failed", "thermal_stop"):
             report["status"] = "failed"
-            report["supervision"] = dict(
+            report["supervision"].update(
                 stop_reason="immediate_temperature" if outcome == "thermal_stop" else None,
                 returncode=0 if outcome == "thermal_stop" else 1, forced=False)
             if outcome == "thermal_stop":
                 report["child"] = {"status": "passed"}
         template = trace()[0]
         rows = [dict(template, t=i/2) for i in range(100)]
+        if variant == "candidate" and outcome == "warm_mismatch":
+            for row in rows:
+                row["temperature_c"] += 6
         (Path(cwd)/"telemetry.jsonl").write_text(
             "".join(json.dumps(row)+"\n" for row in rows), encoding="utf-8")
         return report
 
-    telemetry = NS(GpuSampler=lambda uuid: object(), supervise=supervise)
+    telemetry = iv.load_helper(iv.TELEMETRY_PATH, iv.sha_file(iv.TELEMETRY_PATH), "_telemetry_control")
+    monkeypatch.setattr(telemetry, "GpuSampler", lambda uuid: object())
+    monkeypatch.setattr(telemetry, "supervise", supervise)
     original_load = iv.load_helper
     monkeypatch.setattr(iv, "load_helper", lambda path, *args:
                         telemetry if path == iv.TELEMETRY_PATH else original_load(path, *args))
-    args = NS(manifest="stub", benchmark_media=media, case="short", dry_run=False)
+    args = NS(manifest="stub", benchmark_media=media, case="short", dry_run=False,
+              start_temperature_c=50 if strict else None)
     code = bm.controller(iv, args)
     path, = Path(config["scratch"]).glob("stage1d-benchmark-*/summary.json")
     result = json.loads(path.read_text(encoding="utf-8"))
-    success = outcome == "success"
+    success = outcome in ("success", "matched")
+    early_failure = outcome in ("failed", "thermal_stop")
     assert code == (0 if success else 1)
     assert result["status"] == ("passed" if success else "failed")
-    assert calls == (["baseline", "candidate"] if success else ["baseline"])
+    assert calls == (["baseline"] if early_failure else ["baseline", "candidate"])
+    assert policies == ([(50, None), (50, 49)] if strict else [(65, None)]*len(calls))
+    expected_policy = dict(target_c=50, match_delta_c=2, reference_c=49) if strict else dict(target_c=65, match_delta_c=None)
+    assert result["temperature_policy"] == expected_policy
     assert snapshots == [job["revision"] for job in jobs[:len(calls)]]
     assert len(result["children"]) == len(calls)
     if success:
@@ -380,7 +398,7 @@ def test_controller_persists_child_gate(tmp_path, monkeypatch, outcome):
         assert "error" not in result
         assert all(run["telemetry"]["samples"] > 1 for child in result["children"]
                    for run in child["benchmark"]["runs"])
-    else:
+    elif early_failure:
         assert "benchmark child stopped/failed" in result["error"]
         assert "comparison" not in result
         child = result["children"][0]
@@ -389,3 +407,10 @@ def test_controller_persists_child_gate(tmp_path, monkeypatch, outcome):
             "immediate_temperature" if outcome == "thermal_stop" else None)
         if outcome == "thermal_stop":
             assert child["child"]["status"] == "passed"
+
+    elif outcome == "warm_mismatch":
+        assert result["comparison"]["flags"] == ["starting_temperature_difference"]
+        assert result["comparison"]["status"] == "review_required"
+    else:
+        assert "unmatched child starting temperature" in result["error"]
+        assert "comparison" not in result

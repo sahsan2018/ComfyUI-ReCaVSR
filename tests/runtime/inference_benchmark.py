@@ -342,17 +342,25 @@ def controller(iv, args):
     hashes = {key:iv.sha_file(path) for key,path in (
         ("benchmark_sha256",iv.BENCHMARK_PATH),("telemetry_sha256",iv.TELEMETRY_PATH),
         ("matrix_sha256",iv.MATRIX_PATH),("capture_sha256",iv.CAPTURE_PATH),("runner_sha256",iv.RUNNER))}
+    telemetry = iv.load_helper(iv.TELEMETRY_PATH, hashes["telemetry_sha256"], "_recavsr_telemetry")
+    selected = getattr(args, "start_temperature_c", None)
+    target = telemetry.COOL_TARGET if selected is None else selected
+    telemetry.validate_start_policy(target)
+    temperature_policy = dict(target_c=target, match_delta_c=(
+        None if selected is None else telemetry.CHILD_START_DELTA))
     if args.dry_run:
-        print(json.dumps(dict(case=args.case,jobs=jobs,hashes=hashes),indent=2))
+        print(json.dumps(dict(case=args.case,jobs=jobs,hashes=hashes,
+                              temperature_policy=temperature_policy),indent=2))
         return 0
     require(sys.platform == "win32", "native benchmark supervisor requires Windows")
-    telemetry = iv.load_helper(iv.TELEMETRY_PATH, hashes["telemetry_sha256"], "_recavsr_telemetry")
     gpu = telemetry.GpuSampler(config["gpu_uuid"])
     scratch = Path(config["scratch"])
     scratch.mkdir(parents=True,exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="stage1d-benchmark-",dir=scratch))
     print("Local benchmark directory:",run,flush=True)
-    summary = dict(status="failed",case=args.case,hashes=hashes,children=[])
+    summary = dict(status="failed",case=args.case,hashes=hashes,children=[],
+                   temperature_policy=temperature_policy)
+    reference = None
     try:
         require(shutil.disk_usage(run).free >= 10*1024**3, "less than 10 GiB scratch")
         for job in jobs:
@@ -369,11 +377,20 @@ def controller(iv, args):
                         "TRITON_CACHE_DIR","TORCHINDUCTOR_CACHE_DIR"):
                 Path(env[key]).mkdir(parents=True,exist_ok=True)
             child = telemetry.supervise(iv.build_child_command(config,spec_path),env=env,cwd=directory,
-                                        timeout=config["timeout_seconds"],gpu=gpu)
+                                        timeout=config["timeout_seconds"],gpu=gpu,
+                                        start_temperature_c=target, reference_temperature_c=reference)
             summary["children"].append(child)
             iv.write_json(run/"summary.json",summary)
             require(child["status"] == "passed", "benchmark child stopped/failed")
             require(child["hashes"] == hashes, "wrong benchmark helper identity")
+            evidence = child["supervision"]
+            require(evidence["start_temperature_c"] == target
+                    and evidence["reference_temperature_c"] == reference, "wrong child cooldown policy")
+            initial = evidence["initial_gpu"]
+            require(telemetry.start_matches(initial, target, reference), "unmatched child starting temperature")
+            if selected is not None and reference is None:
+                reference = initial["temperature_c"]
+                summary["temperature_policy"]["reference_c"] = reference
             rows = read_trace(directory/"telemetry.jsonl")
             for record in child["benchmark"]["runs"]:
                 record["telemetry"] = summarize_samples(rows,record["start"],record["end"])
