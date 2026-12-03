@@ -1,4 +1,30 @@
-# Architecture: existing baseline
+# Architecture
+
+## Accepted Stage 1 architecture (development candidate)
+
+Stage 1A–1D.4 technically accepted. Production implementation `5648b5aee301124b112f21a6f34ea44ce57cd84e` and final native validation revision `e48e7ffe471a8ea0cd2c426208974039a989c806`. PR #3 targets development; merge and deployment require separate approval. The historical baseline and incremental sections below record the state at their respective review points, not current outstanding gates.
+
+```mermaid
+flowchart TD
+ A[File-backed VIDEO] --> B[PreparedInput: sequential reader]
+ C[IMAGE or component VIDEO] --> D[PreparedInput: array cursor]
+ B --> E[Lazy decoded blocks: 21 then 8]
+ D --> E
+ E --> F[Stateful transformer]
+ F --> G[FlashDecoder]
+ F --> H[Full VAE decode]
+ H --> I[Conditional reference replay for file color correction]
+ G --> J[Finish: RGB8 valid frames]
+ I --> J
+ H -->|No color correction| J
+ J --> K[Bounded Writer and ownership lifecycle]
+ K --> L[Committed file-backed VIDEO]
+ L --> M[ComfyUI Save Video]
+```
+
+FlashDecoder inference uses one sequential video decode after trim resolution; audio and upstream duration/trim-resolution work are separate. No count-first pass or legacy source cache substitution. Known arrays and file EOF drive actual valid counts; model padding never becomes output. Full VAE retains timeline latents and decoded output and replays file references only for color correction. Audio is still fully materialized; array inputs retain frames. Writer publishes only committed output, cleans owned partial files when safe, and retains unresolved ownership/quarantine rather than risking reuse. Existing model math, node IDs, schema/defaults and encoder settings remain unchanged. Native validation supports scoped exact numerical parity, stable sampled long FlashDecoder memory, no meaningful sustained throughput regression, auto/auto Save Video reuse, actual targeted interruption and same-server recovery. It does not establish universal constant memory, natural OOM recovery, recovery from permanently blocked native work, or perfect A/V/VFR/SAR/color-metadata fidelity. See TestingGuide and BenchmarkResults for evidence. Stage 2 should be reassessed against already implemented lifecycle work rather than repeat it.
+
+## Historical recovery-baseline architecture
 
 Status: source review of checkout `a9c5b9b`, parent `8317694` (2.0.0); this is not an implementation specification. `a9c5b9b` is the current validated recovery baseline and contains a temporary decoded-frame-count workaround. Findings describe that checkout, not future EOF-driven behavior.
 
