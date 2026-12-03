@@ -163,3 +163,104 @@ def test_saved_path_rejects_wrong_inventory(tmp_path):
     item["outputs"]["4"]["images"][0]["type"] = "temp"
     with pytest.raises(RuntimeError,match="folder"):
         lv.saved_path(tmp_path,item,"4","success-auto")
+
+
+@pytest.mark.parametrize("outcome",["interrupted","wrong_target","http_only"])
+def test_run_prompt_targets_actual_running_id(tmp_path,monkeypatch,outcome):
+    """Exercise real prompt orchestration with controlled transport, not just reports."""
+    import asyncio
+    import json
+    import sys
+    from types import SimpleNamespace as NS
+
+    pid,h,m = evidence(True)
+    if outcome == "http_only":
+        _,h,m = evidence(False)
+    queue_calls, interrupts = [], []
+    state = dict(client_id="client",active=None)
+    monkeypatch.setitem(sys.modules,"aiohttp",NS(WSMsgType=NS(TEXT=1,BINARY=2)))
+
+    async def request(session,method,endpoint,payload=None):
+        if endpoint == "/queue":
+            queue_calls.append(1)
+            running = [[0,"other" if outcome == "wrong_target" else pid]] if len(queue_calls)==2 else []
+            return dict(queue_running=running,queue_pending=[])
+        if endpoint == "/prompt":
+            assert method == "POST" and payload["client_id"] == "client"
+            assert (tmp_path/"arm-interrupt").is_file()
+            return dict(prompt_id=pid,node_errors={})
+        if endpoint == "/interrupt":
+            assert method == "POST" and payload == {"prompt_id":pid}
+            interrupts.append(payload)
+            return None
+        assert endpoint == "/history/"+pid
+        return h
+
+    async def receive(timeout):
+        row = m.pop(0)
+        return NS(type=1,data=json.dumps(row))
+
+    def observed(directory,prompt_id):
+        assert prompt_id == pid
+        return [dict(event="interrupt_gate")]
+
+    monkeypatch.setattr(lv,"request",request)
+    monkeypatch.setattr(lv,"observer_rows",observed)
+    operation = lv.run_prompt(object(),NS(receive=receive),tmp_path,
+                              lv.prompt_graph("cancel.mkv","cancel"),state,interrupted=True)
+    if outcome == "interrupted":
+        result,item = asyncio.run(operation)
+        assert result == pid and item == h[pid] and state["active"] is None
+        assert interrupts == [{"prompt_id":pid}]
+        assert lv.read_json(tmp_path/(pid+".json"))["targeted_interrupt"]
+    else:
+        with pytest.raises(RuntimeError,match="target prompt not running" if outcome=="wrong_target"
+                           else "wrong terminal history"):
+            asyncio.run(operation)
+        assert interrupts == ([] if outcome=="wrong_target" else [{"prompt_id":pid}])
+        assert not (tmp_path/(pid+".json")).exists()
+        assert state["active"] == pid
+    assert not (tmp_path/"arm-interrupt").exists()
+
+
+@pytest.mark.parametrize("can_settle",[True,False])
+def test_stop_server_requires_idle_and_classifies_forced_exit(tmp_path,monkeypatch,can_settle):
+    import asyncio
+    from types import SimpleNamespace as NS
+
+    clock = [0.]
+    monkeypatch.setattr(lv,"time",NS(perf_counter=lambda:clock[0]))
+    async def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr(lv.asyncio,"sleep",sleep)
+    interrupts = []
+
+    async def request(session,method,endpoint,payload=None):
+        assert method == "POST" and endpoint == "/interrupt"
+        interrupts.append(payload)
+
+    async def idle(session):
+        return can_settle
+
+    class Process:
+        returncode = None
+        killed = False
+        def poll(self):
+            if (tmp_path/"shutdown.request").exists() and can_settle:
+                self.returncode = 0
+                (tmp_path/"server-result.json").write_text("{}")
+            return self.returncode
+        def kill(self):
+            self.killed = True
+            self.returncode = 1
+        def wait(self):
+            return self.returncode
+
+    proc = Process()
+    monkeypatch.setattr(lv,"request",request)
+    monkeypatch.setattr(lv,"idle",idle)
+    result = asyncio.run(lv.stop_server(object(),proc,tmp_path,dict(active="target"),.5))
+    assert result is can_settle
+    assert interrupts == [{"prompt_id":"target"}]
+    assert (tmp_path/"shutdown.request").exists() is can_settle
+    assert proc.killed is (not can_settle)
