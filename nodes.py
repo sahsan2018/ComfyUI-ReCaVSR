@@ -12,9 +12,11 @@ import folder_paths
 from comfy_api.latest import InputImpl, io
 
 from .recavsr import loader
-from .recavsr.session import (DecoderStream, VideoStream, adain_color_fix, block_schedule, padded_size, prepare_block,
-                              scaled_size, upscale_frames, wavelet_color_fix)
-from .recavsr.video_io import ENCODERS, ArrayFrames, FileFrames, Writer, pick_encoder
+from .recavsr.input_source import prepare_array_input, prepare_file_input
+from .recavsr.pipeline import Runtime, run_upscale
+from .recavsr.session import (DecoderStream, VideoStream, adain_color_fix, prepare_block,
+                              upscale_frames, wavelet_color_fix)
+from .recavsr.video_io import ENCODERS, ArrayFrames, Writer, pick_encoder
 
 log = logging.getLogger("ReCaVSR")
 FOLDER = "recavsr"
@@ -116,103 +118,145 @@ class ReCaVSRUpscale(io.ComfyNode):
             raise ValueError("ReCaVSR Upscale Video needs a video or images connected, one of the two")
         if decoder == "vae" and vae is None:
             raise ValueError("decoder = vae needs the Wan 2.2 VAE connected")
+        check_cancel = comfy.model_management.throw_exception_if_processing_interrupted
+        check_cancel()
         if images is not None:
             source = ArrayFrames(images, fps)
+            prepared = prepare_array_input(source, check_cancel)
         elif isinstance(video, InputImpl.VideoFromFile):
-            source = FileFrames(video)
+            prepared = prepare_file_input(video, check_cancel)
         else:  # a VIDEO made from components: its frames are already in memory
             parts = video.get_components()
+            check_cancel()
             source = ArrayFrames(parts.images, parts.frame_rate)
             if parts.audio is not None:
                 source.audio = (parts.audio["waveform"][0].float().numpy(), parts.audio["sample_rate"])
-        total = source.total
-        in_h, in_w = source.get(0, 1).shape[1:3]
-        size = scaled_size(in_h, in_w, scale)
-        height, width = padded_size(*size)
-        blocks = list(block_schedule(total))
-        log.info("ReCaVSR: %d frames %dx%d -> %dx%d (x%g; model size %dx%d), %d blocks, %s transformer, %s kernels, "
-                 "decoder %s, colour fix %s, encoder %s%s", total, in_w, in_h, size[1], size[0], scale, width, height,
-                 len(blocks), model.precision, kernels, decoder, color_fix, encoder, ", attention history in RAM" if kv_offload else "")
-        # fit the activations to the card: whole blocks when they fit, else the input projection a few frames at a time
-        # (one bf16 rounding step from the whole-block result), else the attention history in RAM too
-        card = comfy.model_management.get_total_memory(model.transformer.load_device) * 0.85
-        lq_chunk = activation_bytes(height, width, kv_offload) > card
-        if lq_chunk and not kv_offload and activation_bytes(height, width, False, True) > card:
-            kv_offload = True
-            log.info("ReCaVSR: %dx%d does not fit this card's VRAM otherwise: attention history in RAM", size[1], size[0])
-        need = activation_bytes(height, width, kv_offload, lq_chunk)
-        if need > card:  # the activations alone; the weights can stream, these cannot
-            fits = scale * (card / need) ** 0.5
-            raise ValueError(f"ReCaVSR at {size[1]}x{size[0]} needs about {need / 2**30:.0f} GiB of VRAM for activations even "
-                             f"streamed; this card has {card / 0.85 / 2**30:.0f} GiB. Lower scale to about {fits:.2f} or less, or "
-                             "upscale a smaller input.")
-        if lq_chunk:
-            log.info("ReCaVSR: input projection %d frames at a time to fit %dx%d", LQ_CHUNK_FRAMES, size[1], size[0])
-        chosen = pick_encoder(encoder, size[1], size[0], source.fps)
-        if chosen != encoder:
-            log.info("ReCaVSR: encoder %s -> %s for %dx%d", encoder, chosen, size[1], size[0])
-        encoder = chosen
-        model.transformer.model.lq_proj.chunk = LQ_CHUNK_FRAMES if lq_chunk else 0
-        patchers = model.patchers() if decoder == "flashdecoder" else [model.transformer]
-        started = time.perf_counter()
-        comfy.model_management.load_models_gpu(patchers, memory_required=need)
-        device = model.transformer.load_device
-        folder = os.path.join(folder_paths.get_temp_directory(), "recavsr")
-        os.makedirs(folder, exist_ok=True)
-        path = os.path.join(folder, f"{uuid.uuid4().hex}.mp4")
-        latents = []
-        progress = comfy.utils.ProgressBar(len(blocks))
-        with comfy.model_management.cuda_device_context(device):
-            writer = Writer(path, size[1], size[0], source.fps, encoder, device, source.audio)
-            stream = VideoStream(model.transformer.model, model.prompt, height, width, seed, device, kernels,
-                                 torch.device("cpu") if kv_offload else None)
-            decode = DecoderStream(model.decoder.model, model.latent_format, device, torch.bfloat16, kernels) if decoder == "flashdecoder" else None
-            sync = torch.cuda.synchronize if device.type == "cuda" else lambda device: None
-            sync(device)
+            prepared = prepare_array_input(source, check_cancel)
+
+        def configure(geometry, prepared):
+            return _make_runtime(geometry, prepared, model, scale, color_fix, seed, decoder,
+                                 kernels, kv_offload, encoder, vae, check_cancel)
+
+        def progress(known_frames, ui_total):
+            return _UpscaleProgress(known_frames, ui_total, decoder)
+
+        def wrap(path):
+            result = io.NodeOutput(InputImpl.VideoFromFile(path))
+            log.info("ReCaVSR: output %s", path)
+            return result
+
+        return run_upscale(prepared, scale=scale, decoder=decoder, color_fix=color_fix,
+                           make_runtime=configure, make_progress=progress, wrap_output=wrap,
+                           check_cancel=check_cancel)
+
+
+def _make_runtime(geometry, prepared, model, scale, color_fix, seed, decoder,
+                  kernels, kv_offload, encoder, vae, check_cancel):
+    """Bind the existing model operations to the EOF-driven pipeline."""
+    in_h, in_w = geometry.input_hw
+    size = geometry.size
+    height, width = geometry.padded
+    total = "unknown number of" if prepared.known_frames is None else str(prepared.known_frames)
+    log.info("ReCaVSR: %s frames %dx%d -> %dx%d (x%g; model size %dx%d), %s transformer, %s kernels, "
+             "decoder %s, colour fix %s, encoder %s%s", total, in_w, in_h, size[1], size[0], scale, width, height,
+             model.precision, kernels, decoder, color_fix, encoder, ", attention history in RAM" if kv_offload else "")
+    # fit the activations to the card: whole blocks when they fit, else the input projection a few frames at a time
+    # (one bf16 rounding step from the whole-block result), else the attention history in RAM too
+    card = comfy.model_management.get_total_memory(model.transformer.load_device) * 0.85
+    lq_chunk = activation_bytes(height, width, kv_offload) > card
+    if lq_chunk and not kv_offload and activation_bytes(height, width, False, True) > card:
+        kv_offload = True
+        log.info("ReCaVSR: %dx%d does not fit this card's VRAM otherwise: attention history in RAM", size[1], size[0])
+    need = activation_bytes(height, width, kv_offload, lq_chunk)
+    if need > card:  # the activations alone; the weights can stream, these cannot
+        fits = scale * (card / need) ** 0.5
+        raise ValueError(f"ReCaVSR at {size[1]}x{size[0]} needs about {need / 2**30:.0f} GiB of VRAM for activations even "
+                         f"streamed; this card has {card / 0.85 / 2**30:.0f} GiB. Lower scale to about {fits:.2f} or less, or "
+                         "upscale a smaller input.")
+    if lq_chunk:
+        log.info("ReCaVSR: input projection %d frames at a time to fit %dx%d", LQ_CHUNK_FRAMES, size[1], size[0])
+    chosen = pick_encoder(encoder, size[1], size[0], prepared.fps)
+    if chosen != encoder:
+        log.info("ReCaVSR: encoder %s -> %s for %dx%d", encoder, chosen, size[1], size[0])
+    model.transformer.model.lq_proj.chunk = LQ_CHUNK_FRAMES if lq_chunk else 0
+    patchers = model.patchers() if decoder == "flashdecoder" else [model.transformer]
+    check_cancel()
+    started = time.perf_counter()
+    comfy.model_management.load_models_gpu(patchers, memory_required=need)
+    check_cancel()
+    device = model.transformer.load_device
+    folder = os.path.join(folder_paths.get_temp_directory(), "recavsr")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{uuid.uuid4().hex}.mp4")
+
+    def make_writer(fps, audio, cancel):
+        return Writer(path, size[1], size[0], fps, chosen, device, audio, check_cancel=cancel)
+
+    def make_sessions():
+        stream = VideoStream(model.transformer.model, model.prompt, height, width, seed, device, kernels,
+                             torch.device("cpu") if kv_offload else None)
+        decode = DecoderStream(model.decoder.model, model.latent_format, device, torch.bfloat16, kernels) if decoder == "flashdecoder" else None
+        return stream, decode
+
+    first_sync = True
+
+    def sync():
+        nonlocal first_sync
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        if first_sync:
+            first_sync = False
             log.info("ReCaVSR: models on %s and conditioning ready in %.1f s", device, time.perf_counter() - started)
-            transformer_time = decoder_time = 0.0
-            bar = tqdm(total=total, desc="ReCaVSR", unit="frame", dynamic_ncols=True)
-            for number, (start, valid, block) in enumerate(blocks, 1):
-                lq = prepare_block(source.get(start, start + valid), 0, valid, block, size, device)
-                t0 = time.perf_counter()
-                latent = stream.step(lq)
-                sync(device)
-                t1 = time.perf_counter()
-                if decode is None:
-                    latents.append(latent.cpu())
-                else:
-                    offset, remaining = start, valid
-                    for rgb in decode.step(latent, lq):
-                        take = min(remaining, rgb.shape[2])
-                        if take:
-                            writer.put(finish(rgb[0, :, :take, :size[0], :size[1]].transpose(0, 1), source.get(offset, offset + take), color_fix))
-                            offset += take
-                            remaining -= take
-                    sync(device)
-                t2 = time.perf_counter()
-                transformer_time += t1 - t0
-                decoder_time += t2 - t1
-                bar.update(valid)
-                bar.set_postfix_str(f"block {number}/{len(blocks)}: transformer {(t1 - t0) * 1000:.0f} ms"
-                                    + (f", decode {(t2 - t1) * 1000:.0f} ms" if decode is not None else ""))
-                progress.update(1)
-            bar.close()
-            if decode is None:
-                t0 = time.perf_counter()
-                log.info("ReCaVSR: decoding %d latent frames with the VAE", sum(l.shape[2] for l in latents))
-                rgb = vae.decode(model.latent_format.process_out(torch.cat(latents, 2)))
-                rgb = rgb.reshape(-1, *rgb.shape[-3:])[:total, :size[0], :size[1]].permute(0, 3, 1, 2)
-                for start in range(0, total, 4):  # four frames at a time on the device
-                    writer.put(finish(rgb[start:start + 4].to(device) * 2 - 1, source.get(start, start + 4), color_fix))
-                decoder_time = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            writer.close()
-            if isinstance(source, FileFrames):
-                source.close()
-        elapsed = time.perf_counter() - started
-        log.info("ReCaVSR: %d frames in %.1f s (%.2f fps): transformer %.1f s, decode %.1f s, encode wait %.1f s; %s",
-                 total, elapsed, total / elapsed, transformer_time, decoder_time, time.perf_counter() - t0, path)
-        return io.NodeOutput(InputImpl.VideoFromFile(path))
+
+    def prepare(frames, valid, block):
+        return prepare_block(frames, 0, valid, block, size, device)
+
+    def decode_vae(latents):
+        log.info("ReCaVSR: decoding %d latent frames with the VAE", sum(l.shape[2] for l in latents))
+        return vae.decode(model.latent_format.process_out(torch.cat(latents, 2)))
+
+    def finish_flash(raw, take, references, color):
+        return finish(raw[0, :, :take, :size[0], :size[1]].transpose(0, 1), references, color)
+
+    def finish_vae(raw, start, take, references, color):
+        # The pipeline has validated a single channels-last Wan 2.2 batch.
+        rgb = raw[0, start:start + take, :size[0], :size[1]].permute(0, 3, 1, 2)
+        return finish(rgb.to(device) * 2 - 1, references, color)
+
+    return Runtime(model.transformer.model.in_channels, torch.uint8,
+                   lambda: comfy.model_management.cuda_device_context(device),
+                   make_writer, make_sessions, prepare, sync, lambda latent: latent.cpu(),
+                   decode_vae, finish_flash, finish_vae)
+
+
+class _UpscaleProgress:
+    """Console count for files; reserve UI completion until output handoff."""
+
+    def __init__(self, known_frames, ui_total, decoder):
+        self.known_frames = known_frames
+        self.ui_total = ui_total
+        self.decoder = decoder
+        self.ui = comfy.utils.ProgressBar(ui_total)
+        self.bar = tqdm(total=known_frames, desc="ReCaVSR", unit="frame", dynamic_ncols=True)
+
+    def block(self, number, valid, processed, transformer_seconds, decoder_seconds):
+        self.bar.update(valid)
+        position = str(number) if self.known_frames is None else f"{number}/{self.ui_total - 1}"
+        self.bar.set_postfix_str(f"block {position}: transformer {transformer_seconds * 1000:.0f} ms"
+                                 + (f", decode {decoder_seconds * 1000:.0f} ms"
+                                    if self.decoder == "flashdecoder" else ""))
+        if self.known_frames is not None:
+            self.ui.update(1)
+
+    def close(self):
+        self.bar.close()
+
+    def complete(self, stats):
+        elapsed = stats.elapsed_seconds
+        log.info("ReCaVSR: %d frames in %.1f s (%.2f fps): transformer %.1f s, decode %.1f s, finalization %.1f s",
+                 stats.frames, elapsed, stats.frames / elapsed, stats.transformer_seconds,
+                 stats.decoder_seconds, stats.finalization_seconds)
+        self.ui.update(1)
 
 
 def finish(rgb, frames, color_fix):
