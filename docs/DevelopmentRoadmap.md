@@ -81,3 +81,7 @@ Final PR closeout: production candidate 5648b5a remains byte-identical across pr
 ### Stage 1 integration status
 
 PR #3 merged into `development` at `5b69aca7d59cdf1e9eb8e043c20773828b39ad86`; final pre-merge CPU CI ([47014570503](https://github.com/sahsan2018/ComfyUI-ReCaVSR/actions/runs/47014570503)) and post-merge CPU CI ([47015170820](https://github.com/sahsan2018/ComfyUI-ReCaVSR/actions/runs/47015170820)) passed. The preceding closeout is a historical pre-merge checkpoint. Production deployment remains pending and separately gated. See [CurrentState.md](CurrentState.md) for the current development index and next decisions.
+
+### Development continuity pilot closeout
+
+Tooling T2 (repository continuity) is accepted: [PR #4](https://github.com/sahsan2018/ComfyUI-ReCaVSR/pull/4), candidate `f03e634eb98ad26bd122b0d7adf9b458ff955ee9`, merge `adc06b23f7129539d6f742154901d3cd48c16730`, passing Windows/Ubuntu candidate and post-merge CI. Local configuration and fresh ChatGPT/Codex continuity results were supplied and accepted in the tooling conversation. T3 reusable resume and closeout procedures are also accepted on installation/discovery and behavioral evidence; cross-project adoption is separate. See [CurrentState.md](CurrentState.md). No new production validation, feature changes or deployment are implied. The next ReCaVSR direction still requires a user decision.
