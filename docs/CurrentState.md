@@ -40,9 +40,11 @@ Stage 1 production deployment is pending. Actual installed revision, local modif
 
 ## Current direction and next action
 
-The approved development-workflow continuity pilot is documentation/instruction work only; it does not authorize feature changes. Review this record and its companion documentation diff, confirm relevant CI and integrate only with separate merge approval. After integration, synchronize the development checkout safely and validate fresh ChatGPT and Codex sessions against the repository state. Verify the actual PR/branch state to determine which of these steps remain; this record does not assert a later merge or session-test result.
+The ReCaVSR continuity pilot (tooling T2) is accepted and integrated. [PR #4](https://github.com/sahsan2018/ComfyUI-ReCaVSR/pull/4) preserves the accepted documentation candidate `f03e634eb98ad26bd122b0d7adf9b458ff955ee9` in merge `adc06b23f7129539d6f742154901d3cd48c16730`. Both Windows and Ubuntu jobs passed in [candidate CI](https://github.com/sahsan2018/ComfyUI-ReCaVSR/actions/runs/47020968381) and [post-merge CI](https://github.com/sahsan2018/ComfyUI-ReCaVSR/actions/runs/47021753220). User-supplied session reports and confirmation established local synchronization, template installation, project instructions and successful fresh ChatGPT (inside and outside the Project) and Codex resumption; the initially inconclusive Codex result was resolved by subsequent confirmation and a further resume result. T2 was accepted in the tooling conversation, not by these CI jobs.
 
-After the tooling pilot, the user chooses the next ReCaVSR direction:
+Tooling T3 is also accepted: canonical `resume-development` and `milestone-closeout` procedures were installed and verified in Codex, both explicitly exercised, and reused as attached procedural documents in ChatGPT. Native discovery was demonstrated and automatic resume selection observed behaviorally, not guaranteed. These are tooling acceptance results based on supplied installation/session evidence, not new ReCaVSR runtime tests. Cross-project adoption (T4) is separate. Keep the detailed tooling history in the private workflow record; do not repeat completed pilot checks merely because a session is fresh. This closeout records acceptance, not permission to merge its own documentation changes or begin feature work.
+
+The next ReCaVSR technical direction remains a user decision:
 
 - Deployment readiness and rollback planning, if Stage 1 is to be used in the active installation; actual deployment requires separate approval.
 - Stage 2 lifecycle gap assessment against already accepted ownership, cancellation and cleanup work. Propose only material remaining changes, or close/defer Stage 2 before Stage 3 encoder configuration.
