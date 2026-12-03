@@ -264,3 +264,107 @@ def test_stop_server_requires_idle_and_classifies_forced_exit(tmp_path,monkeypat
     assert interrupts == [{"prompt_id":"target"}]
     assert (tmp_path/"shutdown.request").exists() is can_settle
     assert proc.killed is (not can_settle)
+
+
+@pytest.mark.parametrize("early_torch", [None, "before", "options", "allocator"])
+def test_server_main_bootstrap_boundary(tmp_path, monkeypatch, early_torch):
+    """Real runner entry/bootstrap; controlled installed modules, no GPU/server."""
+    import sys
+    from types import ModuleType, SimpleNamespace as NS
+
+    config = dict(comfyui=str(tmp_path/"comfy"), models=str(tmp_path/"models"))
+    spec_path = tmp_path/"spec.json"
+    lv.iv.write_json(spec_path, dict(config=config, helpers=lv.helper_hashes(),
+                                    source_hashes={}))
+    monkeypatch.setattr(lv.iv, "verify_snapshot", lambda *a: None)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "argv", list(sys.argv))
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    torch = ModuleType("torch")
+    calls = []
+
+    class StartupReached(Exception):
+        pass
+
+    allocator = ModuleType("cuda_malloc")
+    allocator.blacklist = {"controlled GPU"}
+    main = ModuleType("main")
+    # A function defined in the imported module has its own globals. Merely
+    # importing the allocator in the runner cannot satisfy this lookup.
+    main.__dict__.update(expected_allocator=allocator, reached=StartupReached, calls=calls)
+    exec(
+        "def start_comfyui():\n"
+        "    calls.append('start')\n"
+        "    assert cuda_malloc is expected_allocator\n"
+        "    assert 'controlled GPU' in cuda_malloc.blacklist\n"
+        "    raise reached()\n",
+        main.__dict__,
+    )
+    assert "cuda_malloc" not in main.__dict__
+
+    def enable_args():
+        calls.append("enable_args")
+        assert sys.argv == lv.cli(config, tmp_path/"base")
+        assert sys.path[0] == config["comfyui"]
+        if early_torch == "options":
+            monkeypatch.setitem(sys.modules, "torch", torch)
+
+    options = NS(enable_args_parsing=enable_args)
+
+    def import_module(name):
+        calls.append(name)
+        assert "torch" not in sys.modules, "unexpected Torch import before main"
+        if name == "comfy.options":
+            return options
+        if name == "cuda_malloc":
+            if early_torch == "allocator":
+                monkeypatch.setitem(sys.modules, "torch", torch)
+            return allocator
+        assert name == "main"
+        # The real main imports Torch after allocator configuration.
+        monkeypatch.setitem(sys.modules, "torch", torch)
+        return main
+
+    monkeypatch.setattr(lv, "importlib", NS(import_module=import_module))
+    comfy = ModuleType("comfy")
+    comfy.__path__ = []
+    management = ModuleType("comfy.model_management")
+    comfy.model_management = management
+    api = ModuleType("comfy_api")
+    api.__path__ = []
+    latest = ModuleType("comfy_api.latest")
+    latest.InputImpl = NS()
+    api.latest = latest
+    folders = ModuleType("folder_paths")
+    for name, module in (
+        ("comfy", comfy), ("comfy.model_management", management),
+        ("comfy_api", api), ("comfy_api.latest", latest),
+        ("nodes", ModuleType("nodes")), ("folder_paths", folders),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    def verify_runtime(actual_config, base, actual_main, actual_torch, actual_folders):
+        calls.append("verify_runtime")
+        assert actual_config == config and base == tmp_path/"base"
+        assert actual_main is main and actual_torch is torch and actual_folders is folders
+
+    monkeypatch.setattr(lv, "verify_server_runtime", verify_runtime)
+    if early_torch == "before":
+        monkeypatch.setitem(sys.modules, "torch", torch)
+
+    if early_torch is None:
+        with pytest.raises(StartupReached):
+            lv.server_main(spec_path)
+        assert calls == ["comfy.options", "enable_args", "cuda_malloc",
+                         "main", "verify_runtime", "start"]
+        assert main.cuda_malloc is allocator
+    else:
+        with pytest.raises(RuntimeError, match="Torch imported too early"):
+            lv.server_main(spec_path)
+        assert calls == {
+            "before": [],
+            "options": ["comfy.options", "enable_args"],
+            "allocator": ["comfy.options", "enable_args", "cuda_malloc"],
+        }[early_torch]
+        assert "cuda_malloc" not in main.__dict__
+    assert not (tmp_path/"ready.json").exists()

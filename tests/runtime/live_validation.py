@@ -316,6 +316,26 @@ def verify_loaded(nodes, snapshot, hashes):
     iv.verify_snapshot(snapshot,hashes)
 
 
+def bootstrap_main(config, base):
+    """Initialize the pinned imported-server path before any Torch import.
+
+    The normal launcher binds cuda_malloc in main only under __main__.
+    Reuse the initialized allocator module for main.cuda_malloc_warning;
+    do not reload it or run the launcher branch that remaps our GPU UUID.
+    """
+    sys.path.insert(0,config["comfyui"])
+    sys.argv = cli(config,base)
+    require("torch" not in sys.modules, "Torch imported too early")
+    options = importlib.import_module("comfy.options")
+    options.enable_args_parsing()
+    require("torch" not in sys.modules, "Torch imported too early")
+    cuda_malloc = importlib.import_module("cuda_malloc")
+    require("torch" not in sys.modules, "Torch imported too early")
+    main = importlib.import_module("main")
+    main.cuda_malloc = cuda_malloc
+    return main
+
+
 def server_main(spec_path):
     spec = read_json(spec_path)
     directory = Path(spec_path).resolve().parent
@@ -324,13 +344,7 @@ def server_main(spec_path):
     snapshot = base/"custom_nodes"/PACKAGE
     require(spec["helpers"] == helper_hashes(), "live helper changed")
     iv.verify_snapshot(snapshot,spec["source_hashes"])
-    sys.path.insert(0,config["comfyui"])
-    sys.argv = cli(config,base)
-    import comfy.options
-    comfy.options.enable_args_parsing()
-    import cuda_malloc
-    require("torch" not in sys.modules, "Torch imported too early")
-    main = importlib.import_module("main")
+    main = bootstrap_main(config,base)
     import torch
     import nodes as core
     import folder_paths as folders
