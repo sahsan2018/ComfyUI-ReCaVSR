@@ -1,6 +1,7 @@
 # Coding assistant instructions
 
 ## Scope and workflow
+- When resuming development, first read `docs/CurrentState.md` and verify the intended integration/working branch, live revision, local working-tree state where accessible, open PRs and relevant CI. Identify accepted work, active scope, blockers and the next authorized action. Use repository evidence before supplementary memory; historical evidence revisions are not live HEAD, and a recorded proposal does not grant approval.
 - Read `docs/Architecture.md`, `docs/DevelopmentRoadmap.md`, `docs/DesignDecisions.md`, `docs/BenchmarkResults.md` and `docs/TestingGuide.md` before implementation.
 - Work in the separate development checkout. Do not edit the active ComfyUI installation, change its Python packages, download weights, or modify system settings without explicit approval.
 - Keep `main` as the upstream reference; `local/validated-baseline` is the known-good recovery point. Branch from `development` for each milestone. Do not push, merge, or open upstream PRs without authorization.
